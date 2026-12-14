@@ -117,6 +117,13 @@ def generate(fixture_path):
         model_path=path,
         tool_call_parser=fixture.get("tool_call_parser"),
         chunked_prefill_size=4096,
+        trust_remote_code=(
+            "Step3p7ForConditionalGeneration" in (config.get("architectures") or [])
+        ),
+        language_model_only=(
+            not fixture.get("multimodal", False)
+            and "Step5ForConditionalGeneration" in (config.get("architectures") or [])
+        ),
     )
     publish(server_args, role="tokenizer")
     # SGLang's loader, whose fixes for transformers v5 the engine's tokenizer gets.
