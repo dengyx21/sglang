@@ -31,3 +31,11 @@ cargo test -p sglang-api-types --test json_parity
 These tests are written but have not been executed. Only code generation and
 static checks have run; compilation, CPU execution, live engine restart and GPU
 validation remain pending. Tracking: https://github.com/sgl-project/sglang/issues/38075.
+
+## Shared chat rendering (`sglang-processor`)
+
+`/v1/chat/completions`, `/v1/tokenize`, `/v1/messages`, and `/v1/responses` share `sglang-processor`'s single strict chat validation and rendering pipeline (`ChatPrepareOptions { allow_unverified_schema_regex: true }` for standalone serving without a Python fallback engine):
+
+- **Raw roles and message-level tools:** Text chats with SGLang extended roles (`root`, `latest_reminder`) or `developer` message-level `tools` render through the shared raw path even when OpenAI chat lowering is unavailable, while generation options and effective tool declarations are parsed separately. Templates that fall back to typed compatibility rendering (`prepare_chat_compat` / `prepare_chat_format_compat`) remain bounded by `dynamo-protocols`' typed message schema.
+- **Pre-tokenized `input_ids` and stop handling:** When `input_ids` is supplied on `/v1/chat/completions`, the server still validates the original message metadata, effective tools, and prompt broadcast budget before admitting the IDs directly without injecting legacy template stop strings. On raw chat prompts, `ignore_eos` is validated as a boolean, propagated to `sampling_params.ignore_eos`, and skips legacy template stop strings when `true`.
+- **Unified reasoning initial state & `/v1/tokenize`:** `/v1/chat/completions`, `/v1/messages`, and `/v1/responses` all resolve initial reasoning state and special-token retention via `resolve_chat_reasoning_state`. `/v1/tokenize` always routes chat tokenization through the tokenizer pool, honors `add_generation_prompt` / `add_special_tokens` on both strict and compatibility fallback paths, and forwards `model_config.is_multimodal` for legacy BOS parity. `--hf-chat-template-name` remains rejected at Rust server launch via `RUST_SERVER_UNSUPPORTED_ARGS` (`python/sglang/srt/arg_groups/validation_hook.py`).

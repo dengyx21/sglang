@@ -27,7 +27,7 @@ use super::core::{CoreError, ReceivedAs};
 use super::handlers::{CoreCall, CoreHandle};
 use super::http::openai::chat::{
     OutputParsing, SamplingDefaults, chat_event_stream, chat_sampling, prepare_chat_prompt,
-    served_chat_model, starts_in_reasoning, unary_chat_response,
+    resolve_chat_reasoning_state, unary_chat_response,
 };
 use super::http::openai::pd_routing::PDRoutingFields;
 use super::http::openai::{ChatFormatter, ChatTemplateKwargs, unix_seconds_u32};
@@ -676,11 +676,23 @@ impl Anthropic<'_> {
         if let Some(top_k) = request.top_k {
             sampling.top_k = top_k;
         }
-        if served_chat_model(Some(formatter), self.server_args)
-            .keeps_special_tokens(reasoning_parser.as_deref())
-        {
-            sampling.skip_special_tokens = false;
+        let mut reasoning_body = serde_json::Map::new();
+        if let Some(kwargs) = kwargs.as_ref() {
+            let kwargs: serde_json::Map<String, serde_json::Value> =
+                kwargs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            reasoning_body.insert(
+                "chat_template_kwargs".into(),
+                serde_json::Value::Object(kwargs),
+            );
         }
+        let force_reasoning = resolve_chat_reasoning_state(
+            Some(formatter),
+            self.server_args,
+            reasoning_parser.as_deref(),
+            &serde_json::Value::Object(reasoning_body),
+            rendered.prompt.as_str(),
+            &mut sampling,
+        );
         let routing = PDRoutingFields {
             bootstrap_host: request.bootstrap_host,
             bootstrap_port: request.bootstrap_port,
@@ -691,8 +703,6 @@ impl Anthropic<'_> {
         .normalize(1, 1)
         .map_err(|error| AnthropicFailure::invalid(error.to_string()))?;
         let uses_tool_call_structural_tag = sampling.structural_tag.is_some();
-        let starts_in_reasoning =
-            starts_in_reasoning(reasoning_parser.as_deref(), rendered.prompt.as_str());
         let native = GenerateRequest {
             rid: Rid::new(),
             chat_prompt: Some(Box::new(rendered)),
@@ -704,7 +714,7 @@ impl Anthropic<'_> {
             routed_dp_rank: routing.routed_dp_rank,
             disagg_prefill_dp_rank: routing.disagg_prefill_dp_rank,
             // The grammar starts after the open reasoning, as on the chat route.
-            require_reasoning: starts_in_reasoning,
+            require_reasoning: force_reasoning == Some(true),
             ..Default::default()
         };
         let call = self
@@ -718,7 +728,7 @@ impl Anthropic<'_> {
             parsing: OutputParsing::Text {
                 reasoning_parser,
                 reasoning_options: ReasoningOptions {
-                    force_reasoning: starts_in_reasoning.then_some(true),
+                    force_reasoning,
                     ..Default::default()
                 },
                 tool_parser: parser,
@@ -1455,6 +1465,144 @@ mod tests {
         let json = serde_json::to_value(&chat).unwrap();
         assert_eq!(json["messages"][1]["reasoning_content"], "hmm");
         assert_eq!(json["messages"][1]["content"], "ok");
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_submit_respects_thinking_toggle_and_keeps_special_tokens() {
+        use crate::api_server::handlers::{CoreConfig, CoreHandle, CoreMetadata};
+        use crate::message::request::RequestKind;
+        use crate::tokenizer_manager::wiring::TmEvent;
+
+        let server_args = ServerArgs {
+            reasoning_parser: Some("kimi_k3".into()),
+            ..Default::default()
+        };
+        let (tx, rx) = flume::unbounded::<TmEvent>();
+        let core = CoreHandle::new(
+            tx,
+            flume::unbounded().0,
+            CoreConfig {
+                response_capacity: 4,
+                response_activity: Default::default(),
+                thread_panics: Default::default(),
+                startup_ready: true,
+                is_disaggregation: false,
+                mm_limits: Default::default(),
+                multimodal: false,
+                peer_endpoints: vec![],
+                metadata: CoreMetadata::from(&server_args),
+                metrics: None,
+                request_log: None,
+                generate_validator: None,
+                abort_hook: None,
+            },
+        );
+        let formatter = ChatFormatter::KimiK3;
+        let anthropic = Anthropic {
+            core: &core,
+            chat_formatter: Some(&formatter),
+            server_args: &server_args,
+        };
+        for (thinking, expected_force) in [
+            (Some(serde_json::json!({"type": "disabled"})), Some(false)),
+            (None, Some(true)),
+        ] {
+            let mut payload = serde_json::json!({
+                "model": "m",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}],
+            });
+            if let Some(thinking) = thinking {
+                payload["thinking"] = thinking;
+            }
+            let submitted = anthropic.submit(request(payload), false).await.unwrap();
+            let OutputParsing::Text {
+                reasoning_options, ..
+            } = submitted.parsing
+            else {
+                panic!("expected text output parsing");
+            };
+            assert_eq!(reasoning_options.force_reasoning, expected_force);
+            let TmEvent::Intake { request, .. } = rx.try_recv().unwrap() else {
+                panic!("expected generation intake");
+            };
+            let RequestKind::Generate(generate) = request.kind else {
+                panic!("expected generate request");
+            };
+            assert!(
+                !generate.sampling_params.skip_special_tokens,
+                "Kimi K3 must preserve special tokens on /v1/messages"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn minimax_m3_submit_starts_in_reasoning_when_prompt_opens_think() {
+        use crate::api_server::handlers::{CoreConfig, CoreHandle, CoreMetadata};
+        use crate::message::request::RequestKind;
+        use crate::tokenizer_manager::wiring::TmEvent;
+
+        let server_args = ServerArgs {
+            reasoning_parser: Some("minimax-m3".into()),
+            ..Default::default()
+        };
+        let (tx, rx) = flume::unbounded::<TmEvent>();
+        let core = CoreHandle::new(
+            tx,
+            flume::unbounded().0,
+            CoreConfig {
+                response_capacity: 4,
+                response_activity: Default::default(),
+                thread_panics: Default::default(),
+                startup_ready: true,
+                is_disaggregation: false,
+                mm_limits: Default::default(),
+                multimodal: false,
+                peer_endpoints: vec![],
+                metadata: CoreMetadata::from(&server_args),
+                metrics: None,
+                request_log: None,
+                generate_validator: None,
+                abort_hook: None,
+            },
+        );
+        let template = "{% for m in messages %}{{ m.content }}{% endfor %}{% if enable_thinking is not defined or enable_thinking %}<mm:think>{% endif %}";
+        let formatter =
+            ChatFormatter::from_tokenizer_config(&serde_json::json!({"chat_template": template}))
+                .unwrap();
+        let anthropic = Anthropic {
+            core: &core,
+            chat_formatter: Some(&formatter),
+            server_args: &server_args,
+        };
+        for (thinking, expected_force, expected_require) in [
+            (None, Some(true), true),
+            (Some(serde_json::json!({"type": "disabled"})), None, false),
+        ] {
+            let mut payload = serde_json::json!({
+                "model": "m",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}],
+            });
+            if let Some(thinking) = thinking {
+                payload["thinking"] = thinking;
+            }
+            let submitted = anthropic.submit(request(payload), false).await.unwrap();
+            let OutputParsing::Text {
+                reasoning_options, ..
+            } = submitted.parsing
+            else {
+                panic!("expected text output parsing");
+            };
+            assert_eq!(reasoning_options.force_reasoning, expected_force);
+            let TmEvent::Intake { request, .. } = rx.try_recv().unwrap() else {
+                panic!("expected generation intake");
+            };
+            let RequestKind::Generate(generate) = request.kind else {
+                panic!("expected generate request");
+            };
+            assert_eq!(generate.require_reasoning, expected_require);
+        }
     }
 
     /// The stream state machine over OpenAI chunks emits Python's event

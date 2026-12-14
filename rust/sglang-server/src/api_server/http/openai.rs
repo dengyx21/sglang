@@ -17,6 +17,8 @@ use sglang_processor::openai::OPENAI_MAX_N;
 use std::sync::Arc;
 
 pub(crate) mod chat;
+#[cfg(test)]
+mod chat_input_tests;
 mod completions;
 mod lowered;
 mod models;
@@ -261,27 +263,26 @@ fn indexed_decode_stream(
     .boxed()
 }
 
-/// Content-part keys that carry media: images, video, then audio and files.
-const MEDIA_KEYS: [&str; 5] = ["image_url", "video_url", "input_audio", "audio_url", "file"];
+/// Media is identified by the type of a part in message content. Tool
+/// arguments and application metadata can use the same names as media fields.
+fn media_parts(messages: &serde_json::Value) -> impl Iterator<Item = &str> {
+    messages
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter_map(|part| part["type"].as_str())
+        .filter(|kind| sglang_processor::is_media_part_type(kind))
+}
 
-pub(crate) fn contains_media(value: &serde_json::Value) -> bool {
-    contains_any_key(value, &MEDIA_KEYS)
+pub(crate) fn contains_media(messages: &serde_json::Value) -> bool {
+    sglang_processor::has_media_parts(messages)
 }
 
 /// Media the multimodal pipeline does not take yet: audio and files.
-fn contains_audio_or_file(value: &serde_json::Value) -> bool {
-    contains_any_key(value, &MEDIA_KEYS[2..])
-}
-
-fn contains_any_key(value: &serde_json::Value, keys: &[&str]) -> bool {
-    match value {
-        serde_json::Value::Array(values) => values.iter().any(|v| contains_any_key(v, keys)),
-        serde_json::Value::Object(object) => {
-            object.keys().any(|key| keys.contains(&key.as_str()))
-                || object.values().any(|v| contains_any_key(v, keys))
-        }
-        _ => false,
-    }
+fn contains_audio_or_file(messages: &serde_json::Value) -> bool {
+    media_parts(messages).any(|kind| !matches!(kind, "image_url" | "input_image" | "video_url"))
 }
 
 /// Why a chat or completions request's `model` cannot be served, if it

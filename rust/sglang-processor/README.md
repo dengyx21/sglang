@@ -78,6 +78,7 @@ ChatFormatter::render_request_with_images(serde_json::Value, &default_kwargs) ->
 ChatFormatter::prepare_chat(&Value, &default_kwargs) -> Result<PreparedChat, TemplateError>
 ChatFormatter::prepare_chat_with(&Value, &default_kwargs, ChatPrepareOptions) -> Result<PreparedChat, TemplateError>
 ChatFormatter::prepare_chat_format(Value, &default_kwargs, add_generation_prompt, add_special_tokens, ChatPrepareOptions) -> Result<PreparedChat, TemplateError>
+ChatFormatter::prepare_chat_format_compat(&CreateChatCompletionRequest, &Value, &default_kwargs, add_generation_prompt, add_special_tokens) -> Result<PreparedChat, TemplateError>
 ChatFormatter::validate_chat_input(&Value, ChatPrepareOptions) -> Result<Vec<Value>, TemplateError>
 ChatFormatter::validate_chat_format(&Value, add_generation_prompt, ChatPrepareOptions) -> Result<(), TemplateError>
 ChatFormatter::validate_pretokenized_chat(Option<&ChatFormatter>, &Value, model_type, &default_kwargs, tokenize) -> Result<(), TemplateError>

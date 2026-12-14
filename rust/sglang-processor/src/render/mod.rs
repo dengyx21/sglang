@@ -337,6 +337,7 @@ impl ChatFormatter {
                         args,
                         messages: None,
                         tools: None,
+                        add_generation_prompt: None,
                     },
                 )
             }
@@ -624,31 +625,21 @@ impl ChatFormatter {
         request: &Value,
         add_generation_prompt: bool,
     ) -> Result<(), TemplateError> {
-        match self {
+        if matches!(
+            self,
+            Self::Legacy(_)
+                | Self::KimiK3
+                | Self::KimiK31
+                | Self::DeepSeekV4(_)
+                | Self::DeepSeekV41(_)
+        ) {
             // `serving_tokenize.py::_tokenize_chat_request`: legacy conversation
             // templates and native `chat_encoding_spec` encoders reject explicit
             // `add_generation_prompt` with 400.
-            Self::Legacy(_)
-            | Self::KimiK3
-            | Self::KimiK31
-            | Self::DeepSeekV4(_)
-            | Self::DeepSeekV41(_) => {
-                return Err(TemplateError::Renderer {
-                    message: "add_generation_prompt is supported only with a Jinja chat template."
-                        .into(),
-                });
-            }
-            Self::HuggingFace { jinja: None, .. } | Self::KimiK25 { .. } => {
-                return Err(TemplateError::NeedsRenderFallback {
-                    message: "explicit formatting with this chat template".into(),
-                });
-            }
-            Self::HuggingFace { jinja: Some(_), .. }
-            | Self::Beam { .. }
-            | Self::Glm53(..)
-            | Self::Qwen38 { .. }
-            | Self::Step3p5 { .. }
-            | Self::MiniMaxM3 { .. } => {}
+            return Err(TemplateError::Renderer {
+                message: "add_generation_prompt is supported only with a Jinja chat template."
+                    .into(),
+            });
         }
         if !add_generation_prompt
             && continues_final_message(request).map_err(RenderError::Failed)?
@@ -659,7 +650,24 @@ impl ChatFormatter {
                         .into(),
             });
         }
-        Ok(())
+        match self {
+            Self::HuggingFace { jinja: None, .. } | Self::KimiK25 { .. } => {
+                Err(TemplateError::NeedsRenderFallback {
+                    message: "explicit formatting with this chat template".into(),
+                })
+            }
+            Self::HuggingFace { jinja: Some(_), .. }
+            | Self::Beam { .. }
+            | Self::Glm53(..)
+            | Self::Qwen38 { .. }
+            | Self::Step3p5 { .. }
+            | Self::MiniMaxM3 { .. } => Ok(()),
+            Self::Legacy(_)
+            | Self::KimiK3
+            | Self::KimiK31
+            | Self::DeepSeekV4(_)
+            | Self::DeepSeekV41(_) => unreachable!("handled above"),
+        }
     }
 
     /// The tokenization endpoint's front-door coercion, before Chat validation.
@@ -1061,6 +1069,7 @@ struct TemplateArgsRequest<'a> {
     args: HashMap<String, Value>,
     messages: Option<minijinja::Value>,
     tools: Option<Option<Value>>,
+    add_generation_prompt: Option<bool>,
 }
 
 impl OAIChatLikeRequest for TemplateArgsRequest<'_> {
@@ -1106,7 +1115,8 @@ impl OAIChatLikeRequest for TemplateArgsRequest<'_> {
     }
 
     fn should_add_generation_prompt(&self) -> bool {
-        self.request.should_add_generation_prompt()
+        self.add_generation_prompt
+            .unwrap_or_else(|| self.request.should_add_generation_prompt())
     }
 
     fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {

@@ -38,9 +38,8 @@ pub use self::pydantic_dump::continues_final_message;
 #[cfg(feature = "openai")]
 pub(crate) use self::pydantic_dump::pydantic_bool;
 pub(super) use self::pydantic_dump::{
-    engine_message, normalize_tools, parse_tool_arguments, split_continuation,
-    split_jinja_continuation, tool_model_dump, validate_tokenize_tools, validate_tools_only,
-    validated_tools,
+    engine_message, normalize_tools, parse_tool_arguments, split_jinja_continuation,
+    tool_model_dump, validate_tokenize_tools, validate_tools_only, validated_tools,
 };
 pub(super) use self::qwen38::{
     DEVELOPER_ERROR as QWEN38_DEVELOPER_ERROR, is_qwen38, render as render_qwen38,
