@@ -80,7 +80,8 @@ renders the model:
    - `serving_chat._convert_to_internal_request`: `chat_template_kwargs.reasoning_effort`
      replaces the request effort; server `--default-chat-template-kwargs` merge in.
    - `chat_encoding.resolve_chat_encoding_spec`: which branch renders the model
-     (a spec such as `dsv4`, `dsv32`, `kimi_k3`, `inkling`, or `None` for Jinja).
+     (a spec such as `dsv4`, `dsv32`, `kimi_k3` — shared by `KimiK3` and `KimiK31`,
+     `inkling`, or `None` for Jinja).
      It also reads the server's `--tool-call-parser` (and `--hf-chat-template-name` /
      `--reasoning-parser` where relevant) and whether the tokenizer has a chat
      template. If the deployment depends on the parser, set `tool_call_parser`

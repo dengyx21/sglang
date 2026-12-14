@@ -116,6 +116,8 @@ pub enum ChatFormatter {
     /// Dynamo's K3 formatter: [`Self::render_prompt`] keeps Dynamo's request
     /// semantics, while [`Self::render_request`] follows SGLang's.
     KimiK3,
+    /// Kimi-K3.1 (`model_type == "kimi_k31"`), which adds `"medium"` effort.
+    KimiK31,
     /// MiniMax-M3's and M3.1's Jinja template, which `render_request` renders as SGLang does.
     MiniMaxM3 {
         formatter: PromptFormatter,
@@ -345,6 +347,11 @@ impl ChatFormatter {
                         message: error.to_string(),
                     })
             }
+            ChatFormatter::KimiK31 => KimiK3Formatter::new_k31(true)
+                .render_prompt(request)
+                .map_err(|error| TemplateError::Renderer {
+                    message: error.to_string(),
+                }),
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
                 // Typed messages serialize straight to JSON, skipping minijinja.
                 let messages = match request.typed_messages() {
@@ -429,8 +436,10 @@ impl ChatFormatter {
             ChatFormatter::Glm53(formatter, _, _) => {
                 render_glm53(formatter, request, default_kwargs, input).map(text)
             }
-            ChatFormatter::KimiK3 => {
-                return render_kimi_k3(request, default_kwargs, input).map_err(TemplateError::from);
+            ChatFormatter::KimiK3 | ChatFormatter::KimiK31 => {
+                let is_k31 = matches!(self, ChatFormatter::KimiK31);
+                return render_kimi_k3(is_k31, request, default_kwargs, input)
+                    .map_err(TemplateError::from);
             }
             ChatFormatter::MiniMaxM3 {
                 formatter,
@@ -619,7 +628,11 @@ impl ChatFormatter {
             // `serving_tokenize.py::_tokenize_chat_request`: legacy conversation
             // templates and native `chat_encoding_spec` encoders reject explicit
             // `add_generation_prompt` with 400.
-            Self::Legacy(_) | Self::KimiK3 | Self::DeepSeekV4(_) | Self::DeepSeekV41(_) => {
+            Self::Legacy(_)
+            | Self::KimiK3
+            | Self::KimiK31
+            | Self::DeepSeekV4(_)
+            | Self::DeepSeekV41(_) => {
                 return Err(TemplateError::Renderer {
                     message: "add_generation_prompt is supported only with a Jinja chat template."
                         .into(),
@@ -761,7 +774,7 @@ impl ChatFormatter {
     }
 
     fn validate_model_request(&self, request: &Value) -> Result<(), TemplateError> {
-        if matches!(self, Self::KimiK3) {
+        if matches!(self, Self::KimiK3 | Self::KimiK31) {
             models::validate_kimi_request(request).map_err(RenderError::Failed)?;
         }
         Ok(())
@@ -785,7 +798,7 @@ impl ChatFormatter {
     /// Whether a host may fall back to typed compatibility rendering when
     /// `prepare_chat` declines a request.
     pub fn allows_compat_fallback(&self) -> bool {
-        !matches!(self, Self::KimiK3)
+        !matches!(self, Self::KimiK3 | Self::KimiK31)
     }
 
     /// Whether this formatter can serve OpenAI requests through `/generate`
@@ -924,6 +937,7 @@ impl ChatFormatter {
             | ChatFormatter::DeepSeekV41(_)
             | ChatFormatter::Glm53(..)
             | ChatFormatter::KimiK3
+            | ChatFormatter::KimiK31
             | ChatFormatter::MiniMaxM3 { .. }
             | ChatFormatter::Qwen38 { .. }
             | ChatFormatter::Step3p5 { .. } => None,
@@ -979,7 +993,7 @@ impl ChatFormatter {
             | ChatFormatter::Step3p5 { thinking, .. } => thinking
                 .for_request(tools_enabled)
                 .apply(args, named_tool_choice),
-            ChatFormatter::KimiK3 => ThinkingTemplates::native(true, true)
+            ChatFormatter::KimiK3 | ChatFormatter::KimiK31 => ThinkingTemplates::native(true, true)
                 .for_request(tools_enabled)
                 .apply(args, named_tool_choice),
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {

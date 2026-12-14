@@ -236,11 +236,16 @@ impl ChatFormatter {
         let model_type = model_type.map(str::to_lowercase);
         let PromptFormatter::OAI(formatter) =
             kimi_k3_formatter_for(&model_type, &model_name(model_id), false)?;
+        let processor = if model_type.as_deref() == Some("kimi_k31") {
+            ProcessorFormatter::KimiK31
+        } else {
+            ProcessorFormatter::KimiK3
+        };
         Some(Self {
             formatter,
             defaults: HashMap::new(),
             bos_token: Some("[BOS]".into()),
-            processor: Some(ProcessorFormatter::KimiK3),
+            processor: Some(processor),
             minimax_m31: false,
             worker_defaults: ChatTemplateKwargs::new(),
             prompt_affixes: None,
@@ -322,7 +327,10 @@ impl ChatFormatter {
     /// Kimi-K3 encodes in the checkpoint's chunks, and its OpenAI layer applies K3's rules
     /// (`chat_encoding_spec`).
     pub fn is_kimi_k3(&self) -> bool {
-        matches!(self.processor, Some(ProcessorFormatter::KimiK3))
+        matches!(
+            self.processor,
+            Some(ProcessorFormatter::KimiK3 | ProcessorFormatter::KimiK31)
+        )
     }
 
     /// MiniMax-M3.1, whose always-adaptive thinking contract the chat route
@@ -1421,6 +1429,12 @@ mod tests {
                 "defaults={defaults}, request={req}, prompt={prompt}"
             );
         }
+        let enc_k31 = ChatFormatter::kimi_native(Some("kimi_k31"), "kimi-k3.1").unwrap();
+        assert!(enc_k31.is_kimi_k3());
+        assert!(matches!(
+            enc_k31.processor(),
+            Some(ProcessorFormatter::KimiK31)
+        ));
     }
 
     #[test]
