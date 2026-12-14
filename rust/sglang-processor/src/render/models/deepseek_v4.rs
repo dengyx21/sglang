@@ -154,9 +154,10 @@ pub(crate) fn render(
         }
     }
 
-    let has_message_tools = messages
-        .iter()
-        .any(|m| m["tools"].as_array().is_some_and(|tools| !tools.is_empty()));
+    let has_message_tools = messages.iter().any(|m| {
+        matches!(m["role"].as_str(), Some("system" | "developer"))
+            && m["tools"].as_array().is_some_and(|tools| !tools.is_empty())
+    });
     let mut body = Map::new();
     body.insert("messages".into(), messages.into());
     if let Some(response_format) = request.get("response_format").filter(|f| !f.is_null()) {
@@ -422,6 +423,8 @@ fn parse_effort_budget(effort: &Value) -> Result<u32, String> {
 
 /// The handler's tool dumps: none when `tool_choice` is `"none"` or the request
 /// has no tools, only the chosen one for a named choice (`serving_chat.py`).
+/// Validates every tool via `tool_dump` before `tool_choice` filtering
+/// (`_validate_request`).
 fn handler_tools(request: &Value, input: ChatInput) -> Result<Option<Vec<Value>>, String> {
     let Some(tools) = request["tools"]
         .as_array()
@@ -429,27 +432,22 @@ fn handler_tools(request: &Value, input: ChatInput) -> Result<Option<Vec<Value>>
     else {
         return Ok(None);
     };
-    let tools = match &request["tool_choice"] {
+    let dumped: Vec<Value> = tools
+        .iter()
+        .map(|tool| tool_dump(tool, input))
+        .collect::<Result<_, _>>()?;
+    let filtered = match &request["tool_choice"] {
         Value::String(choice) if choice == "none" => return Ok(None),
         Value::Object(_) => {
             let name = &request["tool_choice"]["function"]["name"];
-            let chosen: Vec<Value> = tools
-                .iter()
+            dumped
+                .into_iter()
                 .filter(|tool| &tool["function"]["name"] == name)
-                .cloned()
-                .collect();
-            if chosen.is_empty() {
-                return Ok(None);
-            }
-            chosen
+                .collect()
         }
-        _ => tools.clone(),
+        _ => dumped,
     };
-    tools
-        .iter()
-        .map(|tool| tool_dump(tool, input))
-        .collect::<Result<_, _>>()
-        .map(Some)
+    Ok((!filtered.is_empty()).then_some(filtered))
 }
 
 /// `Tool.model_dump()`, with the null fields `serving_deepseek_recipe` strips left out.
@@ -508,32 +506,38 @@ fn pre_normalize(
     let Some(Value::Array(messages)) = body.get_mut("messages") else {
         return Err("messages must be an array".into());
     };
+    let disable_tools = choice.as_ref().and_then(Value::as_str) == Some("none");
     let named_choice = choice
         .as_ref()
-        .and_then(Value::as_object)
-        .and_then(|c| c.get("function"))
-        .and_then(|f| f.get("name"));
-    let disable_tools = choice.as_ref().and_then(Value::as_str) == Some("none");
+        .filter(|c| c.is_object())
+        .map(|c| &c["function"]["name"]);
     for message in messages.iter_mut() {
         if message["role"] == "developer" {
             message["role"] = "system".into();
         }
         let is_system = message["role"] == "system";
+        let is_user = message["role"] == "user";
         if let Some(obj) = message.as_object_mut() {
             let tools = match obj.remove("tools") {
-                Some(Value::Array(tools)) if is_system && !disable_tools => {
+                Some(Value::Array(tools)) if is_system => {
                     let mut normalized = Vec::with_capacity(tools.len());
                     for tool in tools {
-                        if let Some(name) = named_choice
-                            && tool["function"]["name"] != *name
+                        // Validate every message-level tool before tool_choice filtering
+                        // (`OpenAIServingChat._validate_request`).
+                        let dumped = tool_dump(&tool, input)?;
+                        if !disable_tools
+                            && named_choice.is_none_or(|name| dumped["function"]["name"] == *name)
                         {
-                            continue;
+                            normalized.push(dumped);
                         }
-                        normalized.push(tool_dump(&tool, input)?);
                     }
                     normalized
                 }
-                _ => Vec::new(),
+                Some(Value::Array(_)) | Some(Value::Null) | None => Vec::new(),
+                Some(other) if !is_user => {
+                    return Err(format!("message tools must be an array, got {other}"));
+                }
+                Some(_) => Vec::new(),
             };
             if !tools.is_empty() {
                 obj.insert("tools".into(), Value::Array(tools));
@@ -622,4 +626,258 @@ fn attach_task(
     }
     segments.push(RenderedSegment::new(token, true));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_tools_validate_before_tool_choice_filtering() {
+        let mut body = json!({
+            "messages": [
+                {
+                    "role": "developer",
+                    "content": "Dev",
+                    "tools": [{"type": "function", "function": {"name": "foo", "strict": "maybe"}}]
+                },
+                {"role": "user", "content": "Hi"}
+            ],
+            "tool_choice": "none"
+        });
+        let err = pre_normalize(body.as_object_mut().unwrap(), false, false, ChatInput::Chat)
+            .expect_err("invalid message tool must fail under tool_choice=none");
+        assert!(
+            err.contains("expected a boolean"),
+            "unexpected error: {err}"
+        );
+
+        let mut body_named = json!({
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "SYS",
+                    "tools": [
+                        {"type": "function", "function": {"name": "bar"}},
+                        {"type": "function", "function": {"name": "foo", "strict": "maybe"}}
+                    ]
+                },
+                {"role": "user", "content": "Hi"}
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "bar"}}
+        });
+        let err = pre_normalize(
+            body_named.as_object_mut().unwrap(),
+            false,
+            false,
+            ChatInput::Chat,
+        )
+        .expect_err("invalid unselected message tool must fail under named tool_choice");
+        assert!(
+            err.contains("expected a boolean"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn message_tools_filtered_and_omitted_when_empty() {
+        let mut none_body = json!({
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "SYS",
+                    "tools": [
+                        {"type": "function", "function": {"name": "foo"}},
+                        {"type": "function", "function": {"name": "bar", "strict": true}}
+                    ]
+                },
+                {"role": "user", "content": "Hi"}
+            ],
+            "tool_choice": "none"
+        });
+        pre_normalize(
+            none_body.as_object_mut().unwrap(),
+            false,
+            false,
+            ChatInput::Chat,
+        )
+        .unwrap();
+        assert!(none_body.get("tool_choice").is_none());
+        assert!(none_body["messages"][0].get("tools").is_none());
+
+        let mut named_body = json!({
+            "messages": [
+                {
+                    "role": "developer",
+                    "content": "Dev",
+                    "tools": [
+                        {"type": "function", "function": {"name": "foo"}},
+                        {"type": "function", "function": {"name": "bar", "description": "B", "strict": true}}
+                    ]
+                },
+                {"role": "user", "content": "Hi"}
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "bar"}}
+        });
+        pre_normalize(
+            named_body.as_object_mut().unwrap(),
+            false,
+            false,
+            ChatInput::Chat,
+        )
+        .unwrap();
+        assert_eq!(named_body["messages"][0]["role"], "system");
+        let tools = named_body["messages"][0]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["function"]["name"], "bar");
+        assert_eq!(tools[0]["function"]["strict"], true);
+    }
+
+    #[test]
+    fn handler_tools_validate_before_tool_choice_filtering() {
+        let invalid_none = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tools": [{"type": "function", "function": {"name": "foo", "strict": "maybe"}}],
+            "tool_choice": "none"
+        });
+        assert!(handler_tools(&invalid_none, ChatInput::Chat).is_err());
+
+        let invalid_named = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tools": [
+                {"type": "function", "function": {"name": "bar"}},
+                {"type": "function", "function": {"name": "foo", "strict": "maybe"}}
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "bar"}}
+        });
+        assert!(handler_tools(&invalid_named, ChatInput::Chat).is_err());
+    }
+
+    #[test]
+    fn non_system_message_tools_stripped_and_invalid_type_rejected() {
+        let mut user_body = json!({
+            "messages": [{"role": "user", "content": "Hi", "tools": [{"type": "function", "function": {"name": "foo"}}]}]
+        });
+        pre_normalize(
+            user_body.as_object_mut().unwrap(),
+            false,
+            false,
+            ChatInput::Chat,
+        )
+        .unwrap();
+        assert!(user_body["messages"][0].get("tools").is_none());
+
+        let mut bad_assistant = json!({
+            "messages": [{"role": "assistant", "content": "ok", "tools": "bad"}]
+        });
+        assert!(
+            pre_normalize(
+                bad_assistant.as_object_mut().unwrap(),
+                false,
+                false,
+                ChatInput::Chat,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn render_message_tools_none_and_named_parity() {
+        let defaults = HashMap::new();
+        let req_none = json!({
+            "model": "m",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "SYS",
+                    "tools": [
+                        {"type": "function", "function": {"name": "foo", "parameters": {"type": "object", "properties": {}}}},
+                        {"type": "function", "function": {"name": "bar", "description": "second tool", "strict": true}}
+                    ]
+                },
+                {"role": "user", "content": "Hi"}
+            ],
+            "tool_choice": "none"
+        });
+        let (p4, _) = render(false, ChatInput::Chat, req_none.clone(), &defaults).unwrap();
+        assert_eq!(
+            p4.as_str(),
+            "<｜begin▁of▁sentence｜>SYS<｜User｜>Hi<｜Assistant｜></think>"
+        );
+        let (p41, _) = render(true, ChatInput::Chat, req_none, &defaults).unwrap();
+        assert_eq!(
+            p41.as_str(),
+            "<｜begin▁of▁sentence｜><｜System｜>SYS<｜User｜>Hi<｜Assistant｜></think>"
+        );
+
+        let req_named = json!({
+            "model": "m",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "SYS",
+                    "tools": [
+                        {"type": "function", "function": {"name": "foo", "parameters": {"type": "object", "properties": {}}}},
+                        {"type": "function", "function": {"name": "bar", "description": "second tool", "strict": true}}
+                    ]
+                },
+                {"role": "user", "content": "Hi"}
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "bar"}}
+        });
+        let v4_err = render(false, ChatInput::Chat, req_named.clone(), &defaults).unwrap_err();
+        assert!(
+            v4_err.contains("cannot render tools declared in messages"),
+            "unexpected V4 error: {v4_err}"
+        );
+
+        let (p41_named, _) = render(true, ChatInput::Chat, req_named, &defaults).unwrap();
+        assert!(p41_named.as_str().contains("\"name\": \"bar\""));
+        assert!(!p41_named.as_str().contains("\"name\": \"foo\""));
+
+        let req_invalid_none = json!({
+            "model": "m",
+            "messages": [
+                {
+                    "role": "developer",
+                    "content": "Dev",
+                    "tools": [{"type": "function", "function": {"name": "foo", "strict": "maybe"}}]
+                },
+                {"role": "user", "content": "Hi"}
+            ],
+            "tool_choice": "none"
+        });
+        for v41 in [false, true] {
+            let err =
+                render(v41, ChatInput::Chat, req_invalid_none.clone(), &defaults).unwrap_err();
+            assert!(
+                err.contains("expected a boolean"),
+                "unexpected error: {err}"
+            );
+        }
+
+        let req_invalid_named = json!({
+            "model": "m",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "SYS",
+                    "tools": [
+                        {"type": "function", "function": {"name": "bar"}},
+                        {"type": "function", "function": {"name": "foo", "strict": "maybe"}}
+                    ]
+                },
+                {"role": "user", "content": "Hi"}
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "bar"}}
+        });
+        for v41 in [false, true] {
+            let err =
+                render(v41, ChatInput::Chat, req_invalid_named.clone(), &defaults).unwrap_err();
+            assert!(
+                err.contains("expected a boolean"),
+                "unexpected error: {err}"
+            );
+        }
+    }
 }
