@@ -275,6 +275,29 @@ impl ChatFormatter {
                 default_kwargs,
             )
             .map(text),
+            ChatFormatter::Legacy(legacy) => {
+                let continuing = continues_final_message(&request)
+                    .map_err(|message| TemplateError::Renderer { message })?;
+                let last_is_assistant = request["messages"]
+                    .as_array()
+                    .and_then(|messages| messages.last())
+                    .and_then(|message| message["role"].as_str())
+                    .is_some_and(|role| role.eq_ignore_ascii_case("assistant"));
+                if !(continuing && last_is_assistant)
+                    && legacy.spec.has_enable_thinking_suffix
+                    && request["chat_template_kwargs"]
+                        .get("enable_thinking")
+                        .or_else(|| default_kwargs.get("enable_thinking"))
+                        .is_some_and(|value| !value.is_null())
+                {
+                    return Err(TemplateError::NeedsRenderFallback {
+                        message: "the Python legacy reasoning prefix".into(),
+                    });
+                }
+                return legacy
+                    .render_raw_with_continuation(&request, continuing, true)
+                    .map(|prompt| (RenderedPrompt::text(prompt), String::new()));
+            }
             _ => Err(RenderError::Declined("this formatter's requests".into())),
         }
         .map_err(template_error)

@@ -1,6 +1,6 @@
 //! Resolve the `--chat-template` argument and the tokenizer config to a formatter.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dynamo_protocols::types::CreateChatCompletionRequest;
@@ -25,6 +25,26 @@ pub fn load_chat_formatter(
     model_type: Option<&str>,
     chat_template_arg: Option<&str>,
 ) -> Result<ChatFormatter, TemplateError> {
+    load_chat_formatter_with_files(
+        config_file,
+        model_path,
+        model_type,
+        chat_template_arg,
+        &[],
+        None,
+        None,
+    )
+}
+
+pub(super) fn load_chat_formatter_with_files(
+    config_file: Option<&str>,
+    model_path: Option<&str>,
+    model_type: Option<&str>,
+    chat_template_arg: Option<&str>,
+    checkpoint_files: &[(String, PathBuf)],
+    fallback_file: Option<&Path>,
+    hf_chat_template_name: Option<&str>,
+) -> Result<ChatFormatter, TemplateError> {
     // Python resolves registry names before looking at the filesystem — and
     // before touching the tokenizer config, so a built-in name works even when
     // `tokenizer_config.json` is absent.
@@ -45,57 +65,227 @@ pub fn load_chat_formatter(
         return Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter { spec })));
     }
 
+    // Explicit non-`.jinja` legacy conversation JSON works without `tokenizer_config.json`,
+    // matching Python's `TemplateManager._load_json_chat_template`.
+    let explicit_file = if let Some(argument) = chat_template_arg {
+        let path = Path::new(argument);
+        if !path.exists() {
+            return Err(TemplateError::NotFound {
+                path: path.to_path_buf(),
+            });
+        }
+        if !path.is_file() {
+            return Err(TemplateError::NotFile {
+                path: path.to_path_buf(),
+            });
+        }
+        if path.extension().and_then(|extension| extension.to_str()) == Some("jinja") {
+            let template = read_to_string(path, "chat template")?;
+            Some(Value::String(
+                template.trim_matches('\n').replace("\\n", "\n"),
+            ))
+        } else {
+            let template_text = read_to_string(path, "chat template")?;
+            let template = parse_json(&template_text, path, "chat template")?;
+            if template.is_string() {
+                Some(template)
+            } else if let Some(chat_template) = template.get("chat_template") {
+                Some(chat_template.clone())
+            } else {
+                return Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter {
+                    spec: parse_legacy_template(&template, path)?,
+                })));
+            }
+        }
+    } else {
+        None
+    };
+
     // Every remaining source builds the HF renderer around the tokenizer
     // config (the template itself, or the argument injected into it).
-    let Some(config_file) = config_file else {
-        return Err(TemplateError::MissingConfig);
+    let mut config = match config_file.map(Path::new) {
+        Some(path) => parse_json(
+            &read_to_string(path, "tokenizer config")?,
+            path,
+            "tokenizer config",
+        )?,
+        None if explicit_file.is_some()
+            || !checkpoint_files.is_empty()
+            || fallback_file.is_some() =>
+        {
+            json!({})
+        }
+        None => return Err(TemplateError::MissingConfig),
     };
 
-    let config_path = Path::new(config_file);
-    let config_text = read_to_string(config_path, "tokenizer config")?;
-    let mut config = parse_json(&config_text, config_path, "tokenizer config")?;
-
-    let Some(argument) = chat_template_arg else {
-        return ChatFormatter::from_tokenizer_config_with_type(&config, model_type);
-    };
-
-    let path = Path::new(argument);
-    if !path.exists() {
-        return Err(TemplateError::NotFound {
-            path: path.to_path_buf(),
-        });
-    }
-    if !path.is_file() {
-        return Err(TemplateError::NotFile {
-            path: path.to_path_buf(),
-        });
-    }
-
-    if path.extension().and_then(|extension| extension.to_str()) == Some("jinja") {
-        let template = read_to_string(path, "chat template")?;
-        set_chat_template(
-            &mut config,
-            Value::String(template.trim_matches('\n').replace("\\n", "\n")),
-        )?;
-        return ChatFormatter::from_tokenizer_config_with_type(&config, model_type);
-    }
-
-    let template_text = read_to_string(path, "chat template")?;
-    let template = parse_json(&template_text, path, "chat template")?;
-
-    // HF-style JSON files may carry chat_template directly. Legacy SGLang
-    // files carry Conversation fields and are translated below.
-    if template.is_string() {
+    if let Some(template) = explicit_file {
         set_chat_template(&mut config, template)?;
-        ChatFormatter::from_tokenizer_config_with_type(&config, model_type)
-    } else if let Some(chat_template) = template.get("chat_template") {
-        set_chat_template(&mut config, chat_template.clone())?;
-        ChatFormatter::from_tokenizer_config_with_type(&config, model_type)
-    } else {
-        Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter {
-            spec: parse_legacy_template(&template, path)?,
-        })))
+        return ChatFormatter::from_tokenizer_config_with_options(
+            &config,
+            model_type,
+            hf_chat_template_name,
+        );
     }
+
+    if let Some(spec) = resolve_checkpoint_chat_template(
+        &mut config,
+        checkpoint_files,
+        fallback_file,
+        hf_chat_template_name,
+    )? {
+        return Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter { spec })));
+    }
+    ChatFormatter::from_tokenizer_config_with_options(&config, model_type, hf_chat_template_name)
+}
+
+/// Shared checkpoint template resolution (`checkpoint_files` ->
+/// `tokenizer_config.json` -> `fallback_file`), honoring `--hf-chat-template-name`.
+pub(super) fn resolve_checkpoint_chat_template(
+    config: &mut Value,
+    checkpoint_files: &[(String, PathBuf)],
+    fallback_file: Option<&Path>,
+    hf_chat_template_name: Option<&str>,
+) -> Result<Option<super::legacy::LegacySpec>, TemplateError> {
+    if !checkpoint_files.is_empty() {
+        if let Some(name) = hf_chat_template_name {
+            if let Some((_, path)) = checkpoint_files.iter().find(|(key, _)| key == name) {
+                let template = Value::String(read_to_string(path, "chat template")?);
+                tracing::debug!(%name, "selected named checkpoint chat template");
+                set_chat_template(config, template)?;
+                return Ok(None);
+            }
+            if named_template_in_value(&config["chat_template"], name).is_some() {
+                select_checkpoint_chat_template_named(config, Some(name))?;
+                return Ok(None);
+            }
+            let mut available: Vec<String> = checkpoint_files
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect();
+            for embedded in embedded_template_names(&config["chat_template"]) {
+                if !available.contains(&embedded) {
+                    available.push(embedded);
+                }
+            }
+            return Err(TemplateError::Renderer {
+                message: format!(
+                    "Specified template '{name}' not found. Available templates: {available:?}"
+                ),
+            });
+        }
+        let (name, path) = &checkpoint_files[0];
+        let template = Value::String(read_to_string(path, "chat template")?);
+        tracing::debug!(%name, "selected checkpoint chat template");
+        set_chat_template(config, template)?;
+        return Ok(None);
+    }
+
+    if config.get("chat_template").is_none_or(Value::is_null)
+        && let Some(path) = fallback_file
+    {
+        let template = if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+            let text = read_to_string(path, "chat template")?;
+            let parsed = parse_json(&text, path, "chat template")?;
+            if parsed.is_string() {
+                parsed
+            } else if let Some(ct) = parsed.get("chat_template") {
+                ct.clone()
+            } else {
+                return Ok(Some(parse_legacy_template(&parsed, path)?));
+            }
+        } else {
+            Value::String(read_to_string(path, "chat template")?)
+        };
+        tracing::debug!(path = %path.display(), "selected fallback checkpoint chat template");
+        set_chat_template(config, template)?;
+    }
+
+    select_checkpoint_chat_template_named(config, hf_chat_template_name)?;
+    Ok(None)
+}
+
+fn embedded_template_names(value: &Value) -> Vec<String> {
+    match value {
+        Value::Object(templates) => templates.keys().cloned().collect(),
+        Value::Array(entries) => entries
+            .iter()
+            .filter_map(|entry| {
+                entry["name"]
+                    .as_str()
+                    .or_else(|| entry.as_object()?.keys().next().map(String::as_str))
+                    .map(str::to_owned)
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn named_template_in_value<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(templates) => templates.get(name).filter(|t| t.is_string()),
+        Value::Array(entries) => entries.iter().find_map(|entry| {
+            if entry["name"].as_str() == Some(name) {
+                entry.get("template").filter(|t| t.is_string())
+            } else if entry["name"].is_null() {
+                entry.as_object()?.get(name).filter(|t| t.is_string())
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    }
+}
+
+/// Resolve an embedded named `chat_template` map or list, honoring
+/// `--hf-chat-template-name` when set and failing loudly if absent.
+/// Single unnamed `Value::String` templates are left unchanged.
+pub(super) fn select_checkpoint_chat_template_named(
+    config: &mut Value,
+    name: Option<&str>,
+) -> Result<(), TemplateError> {
+    let selected = match (&config["chat_template"], name) {
+        (Value::Object(templates), Some(name)) => {
+            let Some(found) = templates.get(name).filter(|t| t.is_string()) else {
+                let available: Vec<&str> = templates.keys().map(String::as_str).collect();
+                return Err(TemplateError::Renderer {
+                    message: format!(
+                        "Specified template '{name}' not found. Available templates: {available:?}"
+                    ),
+                });
+            };
+            Some(found.clone())
+        }
+        (Value::Array(_), Some(name)) => {
+            let Some(found) = named_template_in_value(&config["chat_template"], name) else {
+                let available = embedded_template_names(&config["chat_template"]);
+                return Err(TemplateError::Renderer {
+                    message: format!(
+                        "Specified template '{name}' not found. Available templates: {available:?}"
+                    ),
+                });
+            };
+            Some(found.clone())
+        }
+        (Value::Object(templates), None) => {
+            templates.values().next().filter(|t| t.is_string()).cloned()
+        }
+        (Value::Array(templates), None) => templates
+            .first()
+            .and_then(|entry| {
+                if entry["name"].is_string() {
+                    entry.get("template")
+                } else {
+                    entry.as_object()?.values().next()
+                }
+            })
+            .filter(|t| t.is_string())
+            .cloned(),
+        _ => None,
+    };
+    if let Some(template) = selected {
+        config["chat_template"] = template;
+    }
+    Ok(())
 }
 
 fn read_to_string(path: &Path, kind: &'static str) -> Result<String, TemplateError> {
@@ -123,6 +313,12 @@ fn set_chat_template(config: &mut Value, chat_template: Value) -> Result<(), Tem
 }
 
 impl ChatFormatter {
+    /// At startup, Python's TemplateManager selects the first authored named
+    /// template in the checkpoint, then uses it across requests.
+    pub fn select_checkpoint_chat_template(config: &mut Value) {
+        let _ = select_checkpoint_chat_template_named(config, None);
+    }
+
     /// Build the HuggingFace formatter from parsed `tokenizer_config.json`
     /// contents, which must carry a `chat_template`; GLM-5.3's, MiniMax-M3's,
     /// Qwen3.8's and StepFun's templates build [`ChatFormatter::Glm53`],
@@ -143,6 +339,40 @@ impl ChatFormatter {
         config: &Value,
         model_type: Option<&str>,
     ) -> Result<Self, TemplateError> {
+        Self::from_tokenizer_config_with_options(config, model_type, None)
+    }
+
+    /// [`Self::from_tokenizer_config_with_type`], selecting a named embedded
+    /// template when `hf_chat_template_name` is set.
+    pub fn from_tokenizer_config_with_options(
+        config: &Value,
+        model_type: Option<&str>,
+        hf_chat_template_name: Option<&str>,
+    ) -> Result<Self, TemplateError> {
+        let mut config = config.clone();
+        select_checkpoint_chat_template_named(&mut config, hf_chat_template_name)?;
+        // Dynamo reads tokenizer configuration too. Keep only the fields used
+        // to render and normalize HF AddedToken objects to their spellings.
+        let Some(fields) = config.as_object_mut() else {
+            return Err(TemplateError::ConfigNotObject);
+        };
+        fields.retain(|key, _| {
+            key == "chat_template" || key.ends_with("_token") || key == "additional_special_tokens"
+        });
+        for (key, value) in fields.iter_mut() {
+            if key == "additional_special_tokens" {
+                for token in value.as_array_mut().into_iter().flatten() {
+                    if let Some(content) = token.get("content").and_then(Value::as_str) {
+                        *token = content.into();
+                    }
+                }
+            } else if key.ends_with("_token")
+                && let Some(content) = value.get("content").and_then(Value::as_str)
+            {
+                *value = content.into();
+            }
+        }
+        let config = &config;
         let glm53 = config["chat_template"].as_str().is_some_and(is_glm53);
         let minimax_m3 = model_type.map_or_else(
             || config["chat_template"].as_str().is_some_and(is_minimax_m3),
@@ -776,5 +1006,55 @@ mod tests {
 
         let _ = std::fs::remove_file(base);
         let _ = std::fs::remove_file(override_path);
+    }
+
+    #[test]
+    fn named_chat_template_selection_and_missing_error() {
+        let map_config = serde_json::json!({
+            "chat_template": {
+                "default": "DEFAULT {{ messages[0].content }}",
+                "tool_use": "TOOL {{ messages[0].content }}"
+            }
+        });
+        let fmt =
+            ChatFormatter::from_tokenizer_config_with_options(&map_config, None, Some("tool_use"))
+                .unwrap();
+        assert_eq!(fmt.render(&request()).unwrap(), "TOOL Be concise.");
+
+        let list_config = serde_json::json!({
+            "chat_template": [
+                {"name": "default", "template": "DEFAULT {{ messages[0].content }}"},
+                {"name": "tool_use", "template": "TOOL {{ messages[0].content }}"}
+            ]
+        });
+        let fmt =
+            ChatFormatter::from_tokenizer_config_with_options(&list_config, None, Some("tool_use"))
+                .unwrap();
+        assert_eq!(fmt.render(&request()).unwrap(), "TOOL Be concise.");
+
+        for cfg in [&map_config, &list_config] {
+            match ChatFormatter::from_tokenizer_config_with_options(cfg, None, Some("missing")) {
+                Err(TemplateError::Renderer { message }) => {
+                    assert!(
+                        message.contains("Specified template 'missing' not found"),
+                        "{message}"
+                    );
+                    assert!(message.contains("tool_use"), "{message}");
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+                Ok(_) => panic!("missing template name must fail loudly"),
+            }
+        }
+
+        // Single unnamed Value::String template is preserved even when a name is passed.
+        let single_config =
+            serde_json::json!({"chat_template": "SINGLE {{ messages[0].content }}"});
+        let fmt = ChatFormatter::from_tokenizer_config_with_options(
+            &single_config,
+            None,
+            Some("tool_use"),
+        )
+        .unwrap();
+        assert_eq!(fmt.render(&request()).unwrap(), "SINGLE Be concise.");
     }
 }

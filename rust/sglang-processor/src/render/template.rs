@@ -63,8 +63,12 @@ impl ChatFormatter {
             .continuing
             .clone()
             .map_err(|message| TemplateError::Renderer { message })?;
+        if let ChatFormatter::Legacy(legacy) = self {
+            return legacy
+                .render_with_continuation(request, continuing)
+                .map(|prompt| (RenderedPrompt::text(prompt), String::new()));
+        }
         let (messages, continuation) = match self {
-            ChatFormatter::Legacy(_) => None,
             // SGLang's K3 encoder splits a trailing assistant turn off only to continue it.
             ChatFormatter::KimiK3 if !continuing => None,
             _ => last_assistant_message(request, continuing)?,

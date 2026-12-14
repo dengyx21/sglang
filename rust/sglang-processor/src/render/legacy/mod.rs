@@ -66,6 +66,9 @@ pub(super) struct LegacySpec {
     pub(super) stop_str: Option<OneOrMany<String>>,
     pub(super) image_token: String,
     pub(super) audio_token: String,
+    /// Whether `Conversation.enable_thinking_suffix` appends a thinking suffix
+    /// after the assistant opening when `enable_thinking` or reasoning is active.
+    pub(super) has_enable_thinking_suffix: bool,
 }
 
 impl Default for LegacySpec {
@@ -81,6 +84,7 @@ impl Default for LegacySpec {
             stop_str: None,
             image_token: "<image>".into(),
             audio_token: "<audio>".into(),
+            has_enable_thinking_suffix: false,
         }
     }
 }
@@ -95,6 +99,113 @@ pub struct LegacyFormatter {
 
 impl LegacyFormatter {
     pub(super) fn render(&self, request: &dyn OAIChatLikeRequest) -> Result<String, TemplateError> {
+        self.render_with_continuation(request, false)
+    }
+
+    /// Render a raw JSON chat body through the legacy conversation template,
+    /// handling case-insensitive roles and Pydantic-validated messages without
+    /// requiring Dynamo's strict typed `CreateChatCompletionRequest`.
+    pub(super) fn render_raw_with_continuation(
+        &self,
+        body: &Value,
+        continuing: bool,
+        add_generation_prompt: bool,
+    ) -> Result<String, TemplateError> {
+        let mut system_message = self.spec.system_message.clone();
+        let mut messages: Vec<(String, String)> = Vec::new();
+        let raw_messages = body["messages"]
+            .as_array()
+            .ok_or_else(|| TemplateError::Renderer {
+                message: "messages must be an array".into(),
+            })?;
+        let mut last_is_assistant = false;
+        for message in raw_messages {
+            let role = message["role"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            last_is_assistant = role == "assistant";
+            match role.as_str() {
+                "system" => {
+                    // `conversation.py::generate_chat_conv`: `content: None` leaves
+                    // `conv.system_message` unchanged rather than raising.
+                    if !message["content"].is_null() {
+                        system_message = extract_raw_single_text(&message["content"], "system")?;
+                    }
+                }
+                "user" => {
+                    let content = match &message["content"] {
+                        Value::String(text) => text.clone(),
+                        Value::Array(parts) => {
+                            let mut text = String::new();
+                            for part in parts {
+                                match part["type"].as_str() {
+                                    Some("text") => {
+                                        text.push_str(part["text"].as_str().unwrap_or_default());
+                                    }
+                                    _ => {
+                                        return Err(TemplateError::MediaContent { role: "user" });
+                                    }
+                                }
+                            }
+                            text
+                        }
+                        _ => return Err(TemplateError::NonTextContent { role: "user" }),
+                    };
+                    messages.push((self.spec.roles.0.clone(), content));
+                }
+                "assistant" => {
+                    let content = if message.get("content").is_none_or(Value::is_null) {
+                        String::new()
+                    } else {
+                        extract_raw_single_text(&message["content"], "assistant")?
+                    };
+                    messages.push((self.spec.roles.1.clone(), content));
+                }
+                "developer" => return Err(TemplateError::UnsupportedRole { role: "developer" }),
+                "tool" => return Err(TemplateError::UnsupportedRole { role: "tool" }),
+                "function" => return Err(TemplateError::UnsupportedRole { role: "function" }),
+                _ => {
+                    return Err(TemplateError::Renderer {
+                        message: format!("unsupported legacy role: {role}"),
+                    });
+                }
+            }
+        }
+        let continuing = continuing && last_is_assistant;
+        if !continuing && add_generation_prompt {
+            messages.push((self.spec.roles.1.clone(), String::new()));
+        }
+        let mut prompt = self.render_prompt(&system_message, &messages)?;
+        if continuing {
+            self.strip_continuation_suffix(&mut prompt);
+        }
+        Ok(prompt)
+    }
+
+    fn strip_continuation_suffix(&self, prompt: &mut String) {
+        // `_apply_conversation_template` strips stops, then separators.
+        let stops = match &self.spec.stop_str {
+            Some(OneOrMany::One(stop)) => std::slice::from_ref(stop),
+            Some(OneOrMany::Many(stops)) => stops.as_slice(),
+            None => &[],
+        };
+        for suffix in stops.iter().map(String::as_str).chain(
+            [Some(self.spec.sep.as_str()), self.spec.sep2.as_deref()]
+                .into_iter()
+                .flatten(),
+        ) {
+            if let Some(rest) = prompt.strip_suffix(suffix) {
+                prompt.truncate(rest.len());
+            }
+        }
+    }
+
+    pub(super) fn render_with_continuation(
+        &self,
+        request: &dyn OAIChatLikeRequest,
+        continuing: bool,
+    ) -> Result<String, TemplateError> {
         let mut system_message = self.spec.system_message.clone();
         let mut messages: Vec<(String, String)> = Vec::new();
         let typed_messages = request
@@ -152,10 +263,19 @@ impl LegacyFormatter {
                 }
             }
         }
-        if request.should_add_generation_prompt() {
+        let continuing = continuing
+            && matches!(
+                typed_messages.last(),
+                Some(ChatCompletionRequestMessage::Assistant(_))
+            );
+        if !continuing && request.should_add_generation_prompt() {
             messages.push((self.spec.roles.1.clone(), String::new()));
         }
-        self.render_prompt(&system_message, &messages)
+        let mut prompt = self.render_prompt(&system_message, &messages)?;
+        if continuing {
+            self.strip_continuation_suffix(&mut prompt);
+        }
+        Ok(prompt)
     }
 
     fn render_prompt(
@@ -602,6 +722,23 @@ fn sep2<'a>(spec: &'a LegacySpec, style: &str) -> Result<&'a str, TemplateError>
         })
 }
 
+/// Raw JSON text extraction for system / assistant legacy messages.
+fn extract_raw_single_text(content: &Value, role: &'static str) -> Result<String, TemplateError> {
+    match content {
+        Value::String(text) => Ok(text.clone()),
+        Value::Array(parts) => {
+            let mut texts = parts
+                .iter()
+                .filter_map(|part| (part["type"] == "text").then(|| part["text"].as_str())?);
+            match (texts.next(), texts.next()) {
+                (Some(text), None) if parts.len() == 1 => Ok(text.to_owned()),
+                _ => Err(TemplateError::NonTextContent { role }),
+            }
+        }
+        _ => Err(TemplateError::NonTextContent { role }),
+    }
+}
+
 /// Python `generate_chat_conv` system extraction: a plain string, or an array
 /// with exactly one `text` part.
 fn extract_system_text(
@@ -691,13 +828,21 @@ pub(super) fn infer_legacy_template_from_model_path(
         return builtin_template("chatml-llava");
     }
     // MiniCPM: 4.6+ uses its own template and must not fall back to the
-    // legacy conv template.
-    if contains("minicpm-v-4.6")
+    // legacy conv template (`conversation.py::match_minicpm`).
+    if matches!(model_type, Some("minicpmv4_6" | "minicpmv4_7"))
+        || contains("minicpm-v-4.6")
         || contains("minicpm-v-4_6")
         || contains("minicpm-o-4.6")
         || contains("minicpm-o-4_6")
+        || contains("minicpm-v-4.7")
+        || contains("minicpm-v-4_7")
+        || contains("minicpm-o-4.7")
+        || contains("minicpm-o-4_7")
     {
         return None;
+    }
+    if contains("minicpm-v-4.5") || contains("minicpm-v-4_5") {
+        return builtin_template("minicpmv-4.5");
     }
     if contains("minicpm-v") {
         return builtin_template("minicpmv");
@@ -1222,7 +1367,16 @@ mod tests {
     /// and nothing else to try, that surfaces as the missing-config error.
     #[test]
     fn minicpm_4_6_skips_legacy_inference() {
-        assert!(infer_legacy_template_from_model_path("minicpm-v-4.6", None).is_none());
+        for model_path in ["minicpm-v-4.6", "minicpm-v-4.7", "minicpm-o-4_7"] {
+            assert!(
+                infer_legacy_template_from_model_path(model_path, None).is_none(),
+                "{model_path}"
+            );
+        }
+        assert!(infer_legacy_template_from_model_path("minicpm-v", Some("minicpmv4_7")).is_none());
+        let v45 = infer_legacy_template_from_model_path("MiniCPM-V-4_5", None).unwrap();
+        assert_eq!(v45.name, "minicpmv-4.5");
+        assert!(v45.has_enable_thinking_suffix);
         assert!(matches!(
             load_chat_formatter(None, Some("minicpm-v-4.6"), None, None),
             Err(TemplateError::MissingConfig)

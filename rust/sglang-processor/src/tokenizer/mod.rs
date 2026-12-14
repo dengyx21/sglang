@@ -21,14 +21,7 @@ pub trait TextTokenizer: Send + Sync {
         continuation: &str,
     ) -> Result<Vec<i32>, Error> {
         let mut ids = self.encode_segments(prompt, false)?;
-        if !continuation.is_empty() {
-            let suffix = self.encode(continuation, true)?;
-            let bos = self.bos_token_id();
-            ids.extend_from_slice(
-                bos.and_then(|bos| suffix.strip_prefix(&[bos]))
-                    .unwrap_or(&suffix),
-            );
-        }
+        append_continuation(self, &mut ids, continuation)?;
         Ok(ids)
     }
 
@@ -43,6 +36,23 @@ pub trait TextTokenizer: Send + Sync {
             .collect::<String>();
         self.encode(&text, add_special_tokens)
     }
+}
+
+fn append_continuation(
+    tokenizer: &(impl TextTokenizer + ?Sized),
+    ids: &mut Vec<i32>,
+    continuation: &str,
+) -> Result<(), Error> {
+    if !continuation.is_empty() {
+        let suffix = tokenizer.encode(continuation, true)?;
+        ids.extend_from_slice(
+            tokenizer
+                .bos_token_id()
+                .and_then(|bos| suffix.strip_prefix(&[bos]))
+                .unwrap_or(&suffix),
+        );
+    }
+    Ok(())
 }
 
 /// Real tokenizer over two already-loaded dynamo handles. Dynamo fixes
