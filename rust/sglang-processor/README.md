@@ -13,15 +13,17 @@ Hosts use the re-exported `dynamo_protocols`, `dynamo_renderer`,
 `dynamo_tokenizers` and `dynamo_multimodal` so their Dynamo versions match the
 processor's.
 
-The `render`, `tokenizer`, `parser` and `mm` features (all default) gate each
-component and its Dynamo crate, so a host that only renders and tokenizes
-skips `dynamo-parsers`.
+The `render`, `tokenizer`, `parser`, `mm` and `openai` features (`render`,
+`tokenizer`, `parser`, `mm` are default) gate each component and its Dynamo
+crate, so a host that only renders and tokenizes skips `dynamo-parsers`, and
+an OpenAI-only build can compile `chat_protocol` + `openai` with `--no-default-features --features openai`.
 
 ```text
 src/
   model_files.rs   find files in a model dir or the HF cache
-  tokenizer/       encode prompts
-  render/          chat request -> prompt
+  chat_protocol.rs shared message/tool-call/effort/input_ids request validation
+  tokenizer/       encode prompts (including PreparedChat::encode)
+  render/          chat request -> prompt (PreparedChat, ValidatedChat, JinjaTemplate)
     models/        model-specific SGLang code
     legacy/        conversation.py templates
   mm/              image bytes + prompt ids -> model inputs
@@ -71,8 +73,18 @@ load_chat_formatter(tokenizer_config, model_path, model_type, chat_template) -> 
 ChatFormatter::from_tokenizer_config_with_options(config, model_type, hf_chat_template_name) -> Result<ChatFormatter, TemplateError>
 ChatFormatter::select_checkpoint_chat_template(config)
 ChatFormatter::render_prompt(&dyn OAIChatLikeRequest) -> Result<RenderedPrompt, TemplateError>
-ChatFormatter::render_request(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String), TemplateError>  // Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, Legacy, MiniMax-M3, Qwen3.8, StepFun
+ChatFormatter::render_request(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String), TemplateError>  // Beam, DeepSeek-V4, V4.1, GLM-5.3, HuggingFace (JinjaTemplate), Kimi K3, Legacy, MiniMax-M3, Qwen3.8, StepFun
 ChatFormatter::render_request_with_images(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String, Vec<serde_json::Value>), TemplateError>  // MiniMax-M3
+ChatFormatter::prepare_chat(&Value, &default_kwargs) -> Result<PreparedChat, TemplateError>
+ChatFormatter::prepare_chat_with(&Value, &default_kwargs, ChatPrepareOptions) -> Result<PreparedChat, TemplateError>
+ChatFormatter::prepare_chat_format(Value, &default_kwargs, add_generation_prompt, add_special_tokens, ChatPrepareOptions) -> Result<PreparedChat, TemplateError>
+ChatFormatter::validate_chat_input(&Value, ChatPrepareOptions) -> Result<Vec<Value>, TemplateError>
+ChatFormatter::validate_chat_format(&Value, add_generation_prompt, ChatPrepareOptions) -> Result<(), TemplateError>
+ChatFormatter::validate_pretokenized_chat(Option<&ChatFormatter>, &Value, model_type, &default_kwargs, tokenize) -> Result<(), TemplateError>
+ChatFormatter::encode_chat_request(&Value, &default_kwargs, &dyn TextTokenizer) -> Result<Vec<i32>, TemplateError>
+ValidatedChat::new(Value, ChatPrepareOptions) / ValidatedChat::with_tools(Value, ChatPrepareOptions) -> Result<..., TemplateError>
+ValidatedTokenizeChat::new(Value, ChatPrepareOptions) -> Result<Self, TemplateError>
+PreparedChat::encode(&dyn TextTokenizer) -> Result<Vec<i32>, ProcessorError>
 ChatFormatter::deepseek_v4(v41, tokenizer_json) -> Result<ChatFormatter, String>
 ChatFormatter::encode_request(serde_json::Value, &default_kwargs) -> Option<Result<Vec<u32>, TemplateError>>  // DeepSeek-V4, V4.1
 ChatFormatter::resolve_thinking(&mut kwargs, tools_enabled, named_tool_choice) -> Option<bool>
@@ -122,9 +134,17 @@ the rendered prompt whole: a control-token spelling in request text encodes as
 that control token, Harmony templates included.
 `render_request` takes the SGLang request body, because DeepSeek-V4 and V4.1 read
 `task`, `continue_final_message` and the `reasoning` object, which
-`OAIChatLikeRequest` lacks, and GLM-5.3, MiniMax-M3, Qwen3.8 and StepFun build their
-template context from it as SGLang does. It returns the continuation prefix separately, since
-SGLang tokenizes it on its own. `default_kwargs` are the server's
+`OAIChatLikeRequest` lacks, and generic `JinjaTemplate` plus GLM-5.3, MiniMax-M3,
+Qwen3.8 and StepFun build their template context from it as SGLang does. It returns
+the continuation prefix separately, since SGLang tokenizes it on its own.
+`prepare_chat` / `prepare_chat_with` / `prepare_chat_format` validate the request
+(including Draft 2020-12 tool parameter schemas via `jsonschema`, declining schema
+regexes unless `ChatPrepareOptions::allow_unverified_schema_regex` is set) and return
+a `PreparedChat` that carries the rendered prompt, continuation, pre-encoded IDs,
+chunking mode, `add_special_tokens`, and optional truncation limit for
+`PreparedChat::encode`. `ValidatedChat` and `ValidatedTokenizeChat` let hosts
+validate messages and tools once before extracting sampling options or admitting
+caller-supplied `input_ids`. `default_kwargs` are the server's
 `--default-chat-template-kwargs`, which apply after the request's own values.
 On a DeepSeek formatter, `render_prompt` rebuilds the body from the trait; on
 Kimi K3 it keeps Dynamo's request semantics, which typed hosts rely on.
@@ -177,8 +197,9 @@ add a model, follow the
 [`processor-model-parity`](../../.agents/skills/processor-model-parity/SKILL.md)
 skill.
 `legacy-bos.json` includes an offline tokenizer (`tests/fixtures/tiny-chat/`)
-and full expected IDs; pinned Kimi K3 cases additionally exercise the real
-checkpoint tokenizer (`tests/scripts/cache_chat_tokenizers.sh`).
+and full expected IDs; `shared-jinja.json` and `qwen3.5-9b.json` cover generic
+strict `JinjaTemplate` validation and rendering; pinned Kimi K3 cases additionally
+exercise the real checkpoint tokenizer (`tests/scripts/cache_chat_tokenizers.sh`).
 `tests/fixtures/selection_parity.json` (generated by
 `tests/scripts/generate_selection_parity.py`, verified by
 `tests/selection_parity.rs`) records Python prompts and token IDs for checkpoint
@@ -189,7 +210,7 @@ To reproduce the required CPU checks:
 ```sh
 rust/sglang-processor/tests/scripts/cache_chat_tokenizers.sh
 rust/sglang-processor/tests/scripts/cache_deepseek_files.sh
-SGLANG_TEST_REQUIRE_TOKENIZERS=1 cargo test --locked --manifest-path rust/Cargo.toml -p sglang-processor --all-features --test parity --test selection_parity
+SGLANG_TEST_REQUIRE_TOKENIZERS=1 cargo test --locked --manifest-path rust/Cargo.toml -p sglang-processor --all-features --test parity --test selection_parity --test prepared_chat --test reasoning_parity
 ```
 
 MiniMax cases can additionally carry `chat_template` to exercise a server-side
@@ -376,6 +397,7 @@ SGLang additions:
 ```rust
 lower_completion(body, &headers, &settings, tokenizer) -> Result<(GenerateRequest, CompletionResponder), Unsupported>
 lower_chat(body, &headers, &settings, &chat_model, render, tokenizer) -> Result<(GenerateRequest, ChatResponder), Unsupported>
+lower_chat_value(&body, &headers, &settings, &chat_model, render, tokenizer) -> Result<(GenerateRequest, ChatResponder), Unsupported>
 responder.unary(items) / responder.stream_data(item) -> OpenAI JSON or SSE events
 // item is Result<GenerateResponse, GenerateStreamError>; unary accepts a Vec of items
 responder.stream_end() // after the transport receives [DONE]
@@ -420,12 +442,8 @@ with the tokenizers the fixtures pin, which
 ```rust
 let (formatter, error) = select_chat_formatter(&ChatFormatterOptions { tokenizer_path, model_path, ..Default::default() });
 let formatter = formatter.ok_or(error)?;
-let thinking = formatter.resolve_thinking(&mut kwargs, tools_enabled, named_tool_choice);
-let prompt = formatter.render_prompt(&request)?;
-let ids = match prompt.encode_segments() {
-    Some(segments) => tokenizer.encode_segments(&segments, false)?,
-    None => tokenizer.encode(prompt.as_str(), false)?,
-};
+let prepared = formatter.prepare_chat(&request_body, &default_kwargs)?;
+let ids = prepared.encode(&tokenizer)?;
 let events = ChatResponseProcessor::new(/* ... */).with_reasoning_state(thinking).process_stream(decoded);
 ```
 

@@ -15,8 +15,8 @@ use super::legacy::{
 };
 use super::thinking::ThinkingTemplates;
 use super::{
-    ChatFormatter, TemplateError, is_beam, is_glm53, is_minimax_m3, is_qwen38, is_step3p5,
-    preserve_messages, prints_arguments_as_xml, takes_content_parts,
+    ChatFormatter, JinjaTemplate, TemplateError, is_beam, is_glm53, is_minimax_m3, is_qwen38,
+    is_step3p5, preserve_messages, prints_arguments_as_xml, takes_content_parts,
 };
 
 pub fn load_chat_formatter(
@@ -51,7 +51,7 @@ pub(super) fn load_chat_formatter_with_files(
     if let Some(argument) = chat_template_arg
         && let Some(spec) = builtin_template(argument)
     {
-        return Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter { spec })));
+        return Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter::new(spec))));
     }
 
     // Python `load_chat_template` (no `--chat-template`): infer a legacy
@@ -62,7 +62,7 @@ pub(super) fn load_chat_formatter_with_files(
         && let Some(spec) = infer_legacy_template_from_model_path(model_path, model_type)
     {
         tracing::info!(%model_path, "inferred legacy chat template from model path");
-        return Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter { spec })));
+        return Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter::new(spec))));
     }
 
     // Explicit non-`.jinja` legacy conversation JSON works without `tokenizer_config.json`,
@@ -92,9 +92,9 @@ pub(super) fn load_chat_formatter_with_files(
             } else if let Some(chat_template) = template.get("chat_template") {
                 Some(chat_template.clone())
             } else {
-                return Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter {
-                    spec: parse_legacy_template(&template, path)?,
-                })));
+                return Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter::new(
+                    parse_legacy_template(&template, path)?,
+                ))));
             }
         }
     } else {
@@ -133,7 +133,7 @@ pub(super) fn load_chat_formatter_with_files(
         fallback_file,
         hf_chat_template_name,
     )? {
-        return Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter { spec })));
+        return Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter::new(spec))));
     }
     ChatFormatter::from_tokenizer_config_with_options(&config, model_type, hf_chat_template_name)
 }
@@ -391,8 +391,10 @@ impl ChatFormatter {
             preserve_messages(&mut render_config, "__sglang_step3p5_messages")
         } else if qwen38.is_none() && beam {
             preserve_messages(&mut render_config, "__sglang_beam_messages")
-        } else {
+        } else if qwen38.is_some() {
             String::new()
+        } else {
+            super::models::preserve_jinja_context(&mut render_config)
         };
         let template: ChatTemplate = serde_json::from_value::<ChatTemplate>(render_config)
             .map_err(|source| TemplateError::Config { source })?;
@@ -409,23 +411,28 @@ impl ChatFormatter {
         })?;
         let formatter = PromptFormatter::OAI(Arc::new(WholePrompt(formatter)));
         Ok(if glm53 {
-            Self::Glm53(formatter)
+            Self::Glm53(
+                formatter,
+                false,
+                config["chat_template"]
+                    .as_str()
+                    .and_then(super::content_format::takes_content_parts),
+            )
         } else if minimax_m3 {
+            let source = config["chat_template"].as_str();
             Self::MiniMaxM3 {
                 formatter,
                 message_context,
-                xml_arguments: config["chat_template"]
-                    .as_str()
-                    .is_some_and(prints_arguments_as_xml),
-                content_parts: config["chat_template"]
-                    .as_str()
-                    .and_then(super::content_format::takes_content_parts),
+                xml_arguments: source.is_some_and(prints_arguments_as_xml),
+                content_parts: source.and_then(super::content_format::takes_content_parts),
+                response_template_parser: false,
             }
         } else if let Some(template) = qwen38 {
             Self::Qwen38 {
                 formatter,
                 thinking,
                 content_parts: takes_content_parts(template),
+                response_template_parser: false,
             }
         } else if step3p5 {
             Self::Step3p5 {
@@ -435,11 +442,13 @@ impl ChatFormatter {
                 content_parts: config["chat_template"]
                     .as_str()
                     .and_then(super::content_format::takes_content_parts),
+                response_template_parser: false,
             }
         } else if beam {
             Self::Beam {
                 formatter,
                 message_context,
+                response_template_parser: false,
             }
         } else {
             let developer_errors = DeveloperErrors::probe(config, &formatter);
@@ -447,6 +456,9 @@ impl ChatFormatter {
                 formatter,
                 thinking,
                 developer_errors,
+                jinja: Some(JinjaTemplate::new(config, message_context, model_type)),
+                compat_content_parts: None,
+                compat_flatten_tool_content: false,
             }
         })
     }

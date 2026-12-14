@@ -6,25 +6,19 @@ use std::collections::HashMap;
 use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
+use super::ModelReasoningHooks;
 use super::pydantic_dump::{
-    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+    continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
     tool_arguments,
 };
 use super::template_context::{
-    ChatTemplateKwargMode, DefaultFalseKwargMode, KwargsPolicy, prepare_model_jinja_args,
-    prints_unlike_python, render_model_jinja, template_tools,
+    PreservedRequest, prepare_model_jinja_args, prints_unlike_python, template_tools,
 };
 use crate::py::{python_float, python_json_compact};
+use crate::reasoning::normalized_request_effort;
 use crate::render::RenderError;
 use crate::render::media::is_media_part_type;
-use crate::render::reasoning::requested_effort;
-
-const KWARGS_POLICY: KwargsPolicy = KwargsPolicy {
-    chat_template: ChatTemplateKwargMode::FailAny,
-    default_false: DefaultFalseKwargMode::StripFalsy,
-    fail_reserved: true,
-    reject_context_tokens: false,
-};
+use crate::render::template::{ChatInput, explicit_jinja_continuation, finish_jinja_continuation};
 
 /// `serving_chat._M3_THINKING_TYPES`.
 const THINKING_TYPES: &[&str] = &["adaptive", "enabled", "disabled"];
@@ -45,17 +39,29 @@ pub(crate) fn prints_arguments_as_xml(template: &str) -> bool {
     template.contains("macro to_xml(val, ns)") && template.contains("to_xml(v, ns_token)")
 }
 
+pub(crate) struct RenderTarget<'a> {
+    pub formatter: &'a PromptFormatter,
+    pub xml_arguments: bool,
+    pub content_parts: Option<bool>,
+    pub message_context: &'a str,
+}
+
 /// Render an SGLang chat request body. Returns the prompt and the
 /// `continue_final_message` prefix, which SGLang tokenizes separately.
 pub(crate) fn render(
-    formatter: &PromptFormatter,
-    xml_arguments: bool,
-    content_parts: Option<bool>,
-    message_context: &str,
+    target: RenderTarget<'_>,
     mut request: Value,
     defaults: &HashMap<String, Value>,
     mut images: Option<&mut Vec<Value>>,
+    input: ChatInput,
 ) -> Result<(String, String), RenderError> {
+    let RenderTarget {
+        formatter,
+        xml_arguments,
+        content_parts,
+        message_context,
+    } = target;
+    let format = input.format();
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
@@ -65,8 +71,17 @@ pub(crate) fn render(
         .map(engine_message)
         .collect();
     validate(&request, &messages).map_err(RenderError::Failed)?;
-    let args = prepare_model_jinja_args(&request, defaults, KWARGS_POLICY, Some(normalize))?;
-    let tools = template_tools(&request, true)?;
+    let (mut args, kwargs_continuation) = prepare_model_jinja_args(
+        &request,
+        defaults,
+        input,
+        ModelReasoningHooks {
+            minimax_m3: true,
+            ..Default::default()
+        },
+        false,
+    )?;
+    let tools = template_tools(&request, input)?;
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }
@@ -84,14 +99,15 @@ pub(crate) fn render(
         .collect::<Result<Vec<_>, _>>()?;
     let rendered_images = images.as_deref().map_or(0, Vec::len);
     let continuing = continues_final_message(&request)?;
-    let keeps_final_assistant = !continuing
+    let keeps_final_assistant = format.is_none()
+        && !continuing
         && messages.last().is_some_and(|last| {
             last["role"] == "assistant" && !last["reasoning_content"].is_null()
         });
     let prefix = if keeps_final_assistant {
         String::new()
     } else {
-        split_continuation(&mut messages, continuing)
+        split_jinja_continuation(&mut messages, continuing, format)
     };
     if rendered_images > 0 && !prefix.is_empty() {
         return Err(RenderError::Declined(
@@ -135,13 +151,30 @@ pub(crate) fn render(
             "text that spells the image placeholder".into(),
         ));
     }
-    let prompt = render_model_jinja(formatter, Some(message_context), messages, tools, args)?;
+    let final_text = explicit_jinja_continuation(format, kwargs_continuation, &mut messages)?;
+    let PromptFormatter::OAI(formatter) = formatter;
+    args.insert(message_context.into(), Value::Array(messages));
+    let mut prompt = formatter
+        .render(&PreservedRequest {
+            tools,
+            args,
+            add_generation_prompt: format.unwrap_or(true),
+        })
+        .map_err(|error| format!("{error:#}"))?;
+    finish_jinja_continuation(&mut prompt, final_text)?;
     if images.is_some() && prompt.matches(IMAGE_PLACEHOLDER).count() != rendered_images {
         return Err(RenderError::Declined(
             "image placeholders that do not match the images".into(),
         ));
     }
     Ok((prompt, prefix))
+}
+
+pub(in crate::render) fn validate_request(request: &Value) -> Result<(), String> {
+    let messages = request["messages"]
+        .as_array()
+        .ok_or("messages must be an array")?;
+    validate(request, messages)
 }
 
 /// `_validate_minimax_m3_request`: the thinking type, the effort within the
@@ -161,7 +194,9 @@ fn validate(request: &Value, messages: &[Value]) -> Result<(), String> {
     }
     // The request's own effort (`reasoning_effort`, or the kwargs one when that is
     // unset) must be in the enum; a server default outside it is dropped instead.
-    let effort = requested_effort(request)
+    let own_effort = normalized_request_effort(request)?;
+    let effort = own_effort
+        .as_ref()
         .or_else(|| request["chat_template_kwargs"].get("reasoning_effort"))
         .filter(|effort| !effort.is_null());
     if let Some(effort) = effort.filter(|effort| {
@@ -179,12 +214,18 @@ fn validate(request: &Value, messages: &[Value]) -> Result<(), String> {
         ));
     }
     let roots: Vec<usize> = (0..messages.len())
-        .filter(|&i| messages[i]["role"] == "root")
+        .filter(|&i| has_role(&messages[i], "root"))
         .collect();
     if !matches!(roots.as_slice(), [] | [0]) {
         return Err("A root message must be the first message, and at most one is allowed.".into());
     }
     tool_call_pairing(messages)
+}
+
+fn has_role(message: &Value, name: &str) -> bool {
+    message["role"]
+        .as_str()
+        .is_some_and(|role| role.eq_ignore_ascii_case(name))
 }
 
 /// `_tool_call_pairing_error`: every assistant tool call is answered by exactly one
@@ -193,7 +234,7 @@ fn tool_call_pairing(messages: &[Value]) -> Result<(), String> {
     let mut pending: Option<Vec<&Value>> = None;
     let mut unpaired_ids = false;
     for message in messages {
-        if message["role"] == "tool" {
+        if has_role(message, "tool") {
             if unpaired_ids {
                 continue;
             }
@@ -219,7 +260,7 @@ fn tool_call_pairing(messages: &[Value]) -> Result<(), String> {
         let calls = message["tool_calls"]
             .as_array()
             .filter(|calls| !calls.is_empty());
-        if let Some(calls) = calls.filter(|_| message["role"] == "assistant") {
+        if let Some(calls) = calls.filter(|_| has_role(message, "assistant")) {
             // A set in Python: a repeated id is answered once.
             let mut ids: Vec<&Value> = Vec::new();
             for id in calls.iter().map(|call| &call["id"]) {
@@ -233,7 +274,7 @@ fn tool_call_pairing(messages: &[Value]) -> Result<(), String> {
         }
     }
     if pending.is_some_and(|pending| !pending.is_empty())
-        && messages.last().is_some_and(|m| m["role"] == "tool")
+        && messages.last().is_some_and(|m| has_role(m, "tool"))
     {
         return Err("Tool calls have no tool message answering them.".into());
     }
@@ -243,7 +284,11 @@ fn tool_call_pairing(messages: &[Value]) -> Result<(), String> {
 /// `_normalize_minimax_m3_request`: the thinking config mapped onto the template's
 /// `thinking_mode`, and the effort kept only while it is in the enum and thinking
 /// is on. An effort never changes the thinking mode.
-fn normalize(kwargs: &mut HashMap<String, Value>, effort: &mut Option<Value>, thinking: &Value) {
+pub(in crate::render) fn normalize(
+    kwargs: &mut HashMap<String, Value>,
+    effort: &mut Option<Value>,
+    thinking: &Value,
+) {
     let kwargs_effort = kwargs.remove("reasoning_effort").filter(|e| !e.is_null());
     let mut current = effort.take().or(kwargs_effort);
     if !thinking.is_null() {
@@ -282,7 +327,7 @@ fn python_floats(value: &mut Value) -> Result<(), RenderError> {
 
 /// `_canonicalize_tool_message_order(sort_text_runs=True)`: each run of tool results
 /// after an assistant's tool calls, sorted into call order when the ids pair one to one.
-fn canonical_tool_order(messages: Vec<Value>) -> Vec<Value> {
+pub(super) fn canonical_tool_order(messages: Vec<Value>) -> Vec<Value> {
     let mut canonical = Vec::with_capacity(messages.len());
     let mut messages = messages.into_iter().peekable();
     while let Some(message) = messages.next() {

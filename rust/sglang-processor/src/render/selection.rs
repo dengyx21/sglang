@@ -107,8 +107,8 @@ pub fn select_chat_formatter(
                 // Python's `KimiK3ChatEncodingAdapter` calls `tokenizer.apply_chat_template`.
                 // On a non-Kimi checkpoint that ships its own HF Jinja template, Dynamo's
                 // hardcoded Kimi K3 formatter would emit Kimi wire tags instead of that
-                // checkpoint's template; downgrade to `ChatFormatter::HuggingFace`, which
-                // declines `render_request` and leaves `render_template` for compat callers.
+                // checkpoint's template; decline strict rendering while preserving the
+                // checkpoint's compatibility formatter for direct Rust server fallback.
                 if !identity.is_kimi_k3()
                     && let Ok(loaded) = loaded
                     && let Some(compat) = downgrade_to_huggingface(loaded)
@@ -155,6 +155,9 @@ pub fn select_chat_formatter(
                     formatter,
                     thinking: ThinkingTemplates::always(),
                     developer_errors: DeveloperErrors::default(),
+                    jinja: None,
+                    compat_content_parts: None,
+                    compat_flatten_tool_content: false,
                 }),
                 None,
             );
@@ -172,6 +175,50 @@ pub fn select_chat_formatter(
     }
     match loaded {
         Ok(mut formatter) => {
+            let parser = config.reasoning_parser.as_deref();
+            let response_template = parser.is_some_and(|p| {
+                p.eq_ignore_ascii_case("beam") || p.eq_ignore_ascii_case("response_template")
+            });
+            match &mut formatter {
+                ChatFormatter::HuggingFace {
+                    jinja: Some(jinja), ..
+                } => {
+                    jinja.response_template_parser = response_template;
+                }
+                ChatFormatter::Beam {
+                    response_template_parser: flag,
+                    ..
+                }
+                | ChatFormatter::Glm53(_, flag, _)
+                | ChatFormatter::Qwen38 {
+                    response_template_parser: flag,
+                    ..
+                }
+                | ChatFormatter::Step3p5 {
+                    response_template_parser: flag,
+                    ..
+                }
+                | ChatFormatter::MiniMaxM3 {
+                    response_template_parser: flag,
+                    ..
+                } => {
+                    *flag = response_template;
+                }
+                ChatFormatter::Legacy(legacy) => {
+                    legacy.model_hooks = super::models::ModelReasoningHooks::from_model_type(
+                        model_type_lower.as_deref(),
+                    );
+                    if let Some(parser) = parser {
+                        let checkpoint =
+                            legacy_checkpoint_template(config, tokenizer_config_file.as_deref());
+                        legacy.configure_reasoning(
+                            &parser.to_ascii_lowercase(),
+                            checkpoint.as_deref(),
+                        );
+                    }
+                }
+                _ => {}
+            }
             if identity.is_kimi_k25()
                 && let ChatFormatter::HuggingFace {
                     formatter: inner,
@@ -182,6 +229,7 @@ pub fn select_chat_formatter(
                 formatter = ChatFormatter::KimiK25 {
                     formatter: inner,
                     thinking,
+                    response_template_parser: response_template,
                 };
             }
             tracing::info!(
@@ -199,38 +247,123 @@ pub fn select_chat_formatter(
 }
 
 fn downgrade_to_huggingface(formatter: ChatFormatter) -> Option<ChatFormatter> {
-    match formatter {
-        hf @ ChatFormatter::HuggingFace { .. } => Some(hf),
-        ChatFormatter::Beam { formatter, .. } => Some(ChatFormatter::HuggingFace {
-            formatter,
-            thinking: ThinkingTemplates::always(),
-            developer_errors: DeveloperErrors::default(),
-        }),
-        ChatFormatter::Glm53(formatter) => Some(ChatFormatter::HuggingFace {
-            formatter,
-            thinking: ThinkingTemplates::always(),
-            developer_errors: DeveloperErrors::default(),
-        }),
-        ChatFormatter::Qwen38 {
-            formatter,
-            thinking,
-            ..
+    let (formatter, thinking, developer_errors, compat_content_parts, compat_flatten_tool_content) =
+        match formatter {
+            ChatFormatter::HuggingFace {
+                formatter,
+                thinking,
+                developer_errors,
+                jinja,
+                compat_content_parts,
+                compat_flatten_tool_content,
+            } => (
+                formatter,
+                thinking,
+                developer_errors,
+                jinja
+                    .as_ref()
+                    .and_then(|j| j.content_parts())
+                    .or(compat_content_parts),
+                jinja.as_ref().map_or(compat_flatten_tool_content, |j| {
+                    j.effective_hooks().flattens_tool_content()
+                }),
+            ),
+            ChatFormatter::Beam { formatter, .. } => (
+                formatter,
+                ThinkingTemplates::always(),
+                DeveloperErrors::default(),
+                None,
+                true,
+            ),
+            ChatFormatter::Glm53(formatter, _, content_parts) => (
+                formatter,
+                ThinkingTemplates::always(),
+                DeveloperErrors::default(),
+                content_parts,
+                true,
+            ),
+            ChatFormatter::Qwen38 {
+                formatter,
+                thinking,
+                content_parts,
+                ..
+            } => (
+                formatter,
+                thinking,
+                DeveloperErrors::default(),
+                Some(content_parts),
+                true,
+            ),
+            ChatFormatter::Step3p5 {
+                formatter,
+                thinking,
+                content_parts,
+                ..
+            } => (
+                formatter,
+                thinking,
+                DeveloperErrors::default(),
+                content_parts,
+                true,
+            ),
+            ChatFormatter::KimiK25 {
+                formatter,
+                thinking,
+                ..
+            } => (formatter, thinking, DeveloperErrors::default(), None, true),
+            ChatFormatter::MiniMaxM3 {
+                formatter,
+                content_parts,
+                ..
+            } => (
+                formatter,
+                ThinkingTemplates::default(),
+                DeveloperErrors::default(),
+                content_parts,
+                true,
+            ),
+            _ => return None,
+        };
+    Some(ChatFormatter::HuggingFace {
+        formatter,
+        thinking,
+        developer_errors,
+        jinja: None,
+        compat_content_parts,
+        compat_flatten_tool_content,
+    })
+}
+
+/// Python still detects thinking features on the tokenizer's template when a
+/// built-in conversation template is selected for rendering.
+fn legacy_checkpoint_template(
+    config: &ChatFormatterOptions,
+    tokenizer_config: Option<&str>,
+) -> Option<String> {
+    let files = checkpoint_chat_templates(&config.tokenizer_path, config.revision.as_deref());
+    if let Some((_, path)) = files.first() {
+        return std::fs::read_to_string(path).ok();
+    }
+    if let Some(path) = tokenizer_config
+        && let Ok(text) = std::fs::read_to_string(path)
+        && let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        ChatFormatter::select_checkpoint_chat_template(&mut parsed);
+        if let Some(template) = parsed["chat_template"].as_str() {
+            return Some(template.to_owned());
         }
-        | ChatFormatter::Step3p5 {
-            formatter,
-            thinking,
-            ..
-        } => Some(ChatFormatter::HuggingFace {
-            formatter,
-            thinking,
-            developer_errors: DeveloperErrors::default(),
-        }),
-        ChatFormatter::MiniMaxM3 { formatter, .. } => Some(ChatFormatter::HuggingFace {
-            formatter,
-            thinking: ThinkingTemplates::default(),
-            developer_errors: DeveloperErrors::default(),
-        }),
-        _ => None,
+    }
+    let fallback = resolve_chat_template_file(&config.tokenizer_path, config.revision.as_deref())?;
+    let text = std::fs::read_to_string(&fallback).ok()?;
+    if fallback.ends_with(".json") {
+        let mut parsed = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+        if let Some(template) = parsed.as_str() {
+            return Some(template.to_owned());
+        }
+        ChatFormatter::select_checkpoint_chat_template(&mut parsed);
+        parsed["chat_template"].as_str().map(str::to_owned)
+    } else {
+        Some(text)
     }
 }
 
@@ -267,6 +400,9 @@ fn deepseek_v32_compat() -> ChatFormatter {
         formatter: PromptFormatter::OAI(Arc::new(DeepSeekV32Formatter::new_chat())),
         thinking: ThinkingTemplates::native(false, false),
         developer_errors: DeveloperErrors::default(),
+        jinja: None,
+        compat_content_parts: None,
+        compat_flatten_tool_content: false,
     }
 }
 
@@ -284,6 +420,9 @@ fn native_fallback(
         // their thinking mode enabled.
         thinking: ThinkingTemplates::native(true, false),
         developer_errors: DeveloperErrors::default(),
+        jinja: None,
+        compat_content_parts: None,
+        compat_flatten_tool_content: false,
     })
 }
 
@@ -408,18 +547,20 @@ mod tests {
         };
         assert!(matches!(
             select_chat_formatter(&options).0,
-            Some(ChatFormatter::HuggingFace { .. })
+            Some(ChatFormatter::HuggingFace { jinja: Some(_), .. })
         ));
 
         // On a non-Kimi checkpoint with its own HF Jinja template, `kimi_k3`
-        // downgrades to `ChatFormatter::HuggingFace` (declining `render_request`)
-        // instead of emitting Kimi wire tags.
+        // declines strict rendering instead of emitting Kimi wire tags.
         options.tool_call_parser = Some("kimi_k3".into());
         let kimi_on_jinja = select_chat_formatter(&options).0.unwrap();
-        assert!(matches!(kimi_on_jinja, ChatFormatter::HuggingFace { .. }));
+        assert!(matches!(
+            kimi_on_jinja,
+            ChatFormatter::HuggingFace { jinja: None, .. }
+        ));
         let request = serde_json::json!({"messages": [{"role": "user", "content": "red"}]});
         assert!(matches!(
-            kimi_on_jinja.render_request(request.clone(), &Default::default()),
+            kimi_on_jinja.prepare_chat(&request, &Default::default()),
             Err(TemplateError::NeedsRenderFallback { .. })
         ));
 
@@ -440,9 +581,12 @@ mod tests {
 
         options.tool_call_parser = Some("deepseekv32".into());
         let formatter = select_chat_formatter(&options).0.unwrap();
-        assert!(matches!(formatter, ChatFormatter::HuggingFace { .. }));
         assert!(matches!(
-            formatter.render_request(request, &Default::default()),
+            formatter,
+            ChatFormatter::HuggingFace { jinja: None, .. }
+        ));
+        assert!(matches!(
+            formatter.prepare_chat(&request, &Default::default()),
             Err(TemplateError::NeedsRenderFallback { .. })
         ));
 
@@ -455,7 +599,45 @@ mod tests {
     }
 
     #[test]
-    fn inkling2_loop_selects_native_huggingface() {
+    fn compat_downgrade_preserves_model_tool_flattening_flag() {
+        let openai_template =
+            "{% for m in messages %}{% for p in m.content %}{{ p.text }}{% endfor %}{% endfor %}";
+        let flag_for = |model_type: &str| {
+            let dir = temp_checkpoint_dir(&format!("compat-tool-{model_type}"));
+            std::fs::write(
+                dir.join("config.json"),
+                serde_json::json!({"model_type": model_type}).to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("tokenizer_config.json"),
+                serde_json::json!({"chat_template": openai_template}).to_string(),
+            )
+            .unwrap();
+            let formatter = select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: dir.to_string_lossy().into_owned(),
+                tool_call_parser: Some("kimi_k3".into()),
+                ..Default::default()
+            })
+            .0
+            .unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            let ChatFormatter::HuggingFace {
+                jinja: None,
+                compat_flatten_tool_content,
+                ..
+            } = formatter
+            else {
+                panic!("expected downgraded HuggingFace compat formatter for {model_type}");
+            };
+            compat_flatten_tool_content
+        };
+        assert!(!flag_for("gigachat4"));
+        assert!(flag_for("custom"));
+    }
+
+    #[test]
+    fn inkling2_loop_and_case_insensitive_response_template_parser() {
         let dir = temp_checkpoint_dir("inkling");
         std::fs::write(
             dir.join("config.json"),
@@ -474,14 +656,42 @@ mod tests {
         .0
         .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(matches!(inkling, ChatFormatter::HuggingFace { .. }));
         assert!(matches!(
-            inkling.render_request(
-                serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}),
+            inkling,
+            ChatFormatter::HuggingFace { jinja: None, .. }
+        ));
+        assert!(matches!(
+            inkling.prepare_chat(
+                &serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}),
                 &Default::default(),
             ),
             Err(TemplateError::NeedsRenderFallback { .. })
         ));
+
+        let parser_dir = temp_checkpoint_dir("response-template-parser");
+        std::fs::write(parser_dir.join("config.json"), r#"{"model_type":"custom"}"#).unwrap();
+        std::fs::write(
+            parser_dir.join("tokenizer_config.json"),
+            r#"{"chat_template":"{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}"}"#,
+        )
+        .unwrap();
+        for parser in ["BEAM", "Response_Template"] {
+            let formatter = select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: parser_dir.to_string_lossy().into_owned(),
+                reasoning_parser: Some(parser.into()),
+                ..Default::default()
+            })
+            .0
+            .unwrap();
+            let ChatFormatter::HuggingFace {
+                jinja: Some(jinja), ..
+            } = formatter
+            else {
+                panic!("expected Jinja formatter for {parser}");
+            };
+            assert!(jinja.response_template_parser, "{parser}");
+        }
+        std::fs::remove_dir_all(&parser_dir).unwrap();
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Native port of Python's `conversation.py` legacy chat templates.
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use dynamo_protocols::types::{
     ChatCompletionRequestAssistantMessageContent, ChatCompletionRequestAssistantMessageContentPart,
@@ -11,6 +11,7 @@ use dynamo_protocols::types::{
 use dynamo_renderer::OAIChatLikeRequest;
 use serde_json::Value;
 
+use super::thinking::{ThinkingPolicy, fixed_checkpoint_policy, legacy_template_toggle};
 use super::{OneOrMany, TemplateError};
 
 mod builtins;
@@ -95,9 +96,130 @@ impl Default for LegacySpec {
 #[derive(Clone)]
 pub struct LegacyFormatter {
     pub(super) spec: LegacySpec,
+    reasoning: PrefixPolicy,
+    has_reasoning_parser: bool,
+    pub(super) model_hooks: super::models::ModelReasoningHooks,
+}
+
+/// The serving layer can append a reasoning opener after the conversation is
+/// rendered. Checkpoint detection overrides detector defaults in Python.
+#[derive(Clone, Copy, Default)]
+enum PrefixPolicy {
+    #[default]
+    Never,
+    Always,
+    Toggle {
+        key: &'static str,
+        default_enabled: bool,
+    },
+    Effort,
+    MiniMax,
+}
+
+impl PrefixPolicy {
+    fn for_parser(parser: &str, checkpoint: Option<&str>) -> Self {
+        // `reasoning_parser.py`: these detectors think internally and never
+        // require the opener from `_apply_conversation_template`.
+        match parser {
+            "deepseek-v3" | "deepseek-v4" | "deepseek-v41" | "dots" | "ernie55" | "flint"
+            | "gigachat4" | "glm45" | "interns1" | "iquest_q1" | "ling3" | "mimo" | "minimax"
+            | "nanbeige" | "poolside_v1" | "qwen3" | "qwen3-thinking" | "qwen4" | "xing4_0" => {
+                return Self::Never;
+            }
+            "minimax-m3" => return Self::MiniMax,
+            _ => {}
+        }
+        if let Some(source) = checkpoint {
+            match fixed_checkpoint_policy(source) {
+                Some(ThinkingPolicy::Always) => return Self::Always,
+                Some(ThinkingPolicy::ReasoningEffort) => return Self::Effort,
+                _ => {}
+            }
+            match legacy_template_toggle(source) {
+                ThinkingPolicy::TemplateToggle {
+                    key,
+                    default_enabled,
+                } => {
+                    return Self::Toggle {
+                        key,
+                        default_enabled,
+                    };
+                }
+                ThinkingPolicy::Always => return Self::Always,
+                _ => {}
+            }
+        }
+        // `_get_reasoning_from_request` falls back to the detector's own
+        // reasoning_default.
+        match parser {
+            "kimi_k2" | "kimi_k3" => Self::Toggle {
+                key: "thinking",
+                default_enabled: true,
+            },
+            "nemotron_3" | "granite_thinking_parser" => Self::Toggle {
+                key: "enable_thinking",
+                default_enabled: true,
+            },
+            "gemma4" => Self::Toggle {
+                key: "enable_thinking",
+                default_enabled: false,
+            },
+            "mistral" => Self::Effort,
+            _ => Self::Always,
+        }
+    }
 }
 
 impl LegacyFormatter {
+    pub(super) fn new(spec: LegacySpec) -> Self {
+        Self {
+            spec,
+            reasoning: PrefixPolicy::Never,
+            has_reasoning_parser: false,
+            model_hooks: Default::default(),
+        }
+    }
+
+    pub(super) fn configure_reasoning(&mut self, parser: &str, checkpoint: Option<&str>) {
+        self.reasoning = PrefixPolicy::for_parser(parser, checkpoint);
+        self.has_reasoning_parser = true;
+    }
+
+    pub(super) fn effective_hooks(&self) -> super::models::ModelReasoningHooks {
+        self.model_hooks
+    }
+
+    pub(super) fn may_append_reasoning_prefix(
+        &self,
+        kwargs: &HashMap<String, Value>,
+        effort: Option<&Value>,
+    ) -> bool {
+        if self.spec.has_enable_thinking_suffix
+            && (self.has_reasoning_parser
+                || kwargs
+                    .get("enable_thinking")
+                    .is_some_and(|value| !value.is_null()))
+        {
+            return true;
+        }
+        match self.reasoning {
+            PrefixPolicy::Never => false,
+            PrefixPolicy::Always => true,
+            PrefixPolicy::Toggle {
+                key,
+                default_enabled: true,
+            } => kwargs.get(key) != Some(&Value::Bool(false)),
+            PrefixPolicy::Toggle {
+                key,
+                default_enabled: false,
+            } => kwargs.get(key) == Some(&Value::Bool(true)),
+            PrefixPolicy::Effort => effort.is_some_and(|value| value != "none"),
+            PrefixPolicy::MiniMax => kwargs
+                .get("thinking_mode")
+                .is_some_and(|value| value == "enabled"),
+        }
+    }
+
     pub(super) fn render(&self, request: &dyn OAIChatLikeRequest) -> Result<String, TemplateError> {
         self.render_with_continuation(request, false)
     }
@@ -1007,9 +1129,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        LegacyFormatter { spec: spec(style) }
-            .render(&request)
-            .unwrap()
+        LegacyFormatter::new(spec(style)).render(&request).unwrap()
     }
 
     /// Every separator style renders exactly like Python's `Conversation.get_prompt()`.
@@ -1131,7 +1251,7 @@ mod tests {
         .unwrap();
         let mut spec = spec("LLAMA2");
         spec.system_message = String::new();
-        let rendered = LegacyFormatter { spec }.render(&request).unwrap();
+        let rendered = LegacyFormatter::new(spec).render(&request).unwrap();
         assert_eq!(rendered, "[INST] Hello ASSISTANT World|sep2|USER");
     }
 
@@ -1148,7 +1268,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        let rendered = LegacyFormatter { spec }.render(&request).unwrap();
+        let rendered = LegacyFormatter::new(spec).render(&request).unwrap();
         assert_eq!(rendered, "USER: Hello|sep|ASSISTANT: World|sep|ASSISTANT:");
     }
 
@@ -1166,7 +1286,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let rendered = LegacyFormatter { spec }.render(&request).unwrap();
+        let rendered = LegacyFormatter::new(spec).render(&request).unwrap();
         assert_eq!(
             rendered,
             "sys|sep|USER\nx Audio 1: <|audio_bos|><|AUDIO|><|audio_eos|>\n y Audio 2: <|audio_bos|><|AUDIO|><|audio_eos|>\n|sep|ASSISTANT\n"
@@ -1186,7 +1306,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let rendered = LegacyFormatter { spec }.render(&request).unwrap();
+        let rendered = LegacyFormatter::new(spec).render(&request).unwrap();
         assert_eq!(
             rendered,
             "sysUSER: <|IMAGE_START|><|IMAGE_PLACEHOLDER|><|IMAGE_END|>What is this?\nASSISTANT: "
@@ -1205,7 +1325,7 @@ mod tests {
         // on a list / None) — error deliberately.
         let mut spec = spec("QWEN2_VL_EMBED");
         spec.stop_str = Some(OneOrMany::Many(vec!["a".into(), "b".into()]));
-        let error = LegacyFormatter { spec }.render(&request).unwrap_err();
+        let error = LegacyFormatter::new(spec).render(&request).unwrap_err();
         assert!(error.to_string().contains("stop_str"));
         // The built-in gme-qwen2-vl registers a single-string stop.
         let spec = builtin_template("gme-qwen2-vl").unwrap();
@@ -1250,9 +1370,7 @@ mod tests {
     /// roles are rejected.
     #[test]
     fn content_extraction_matches_python() {
-        let formatter = LegacyFormatter {
-            spec: spec("CHATML"),
-        };
+        let formatter = LegacyFormatter::new(spec("CHATML"));
         // User array content concatenates text parts.
         let request = serde_json::from_value::<CreateChatCompletionRequest>(serde_json::json!({
             "model": "test",
@@ -1327,11 +1445,9 @@ mod tests {
             ],
             ..Default::default()
         };
-        let rendered = LegacyFormatter {
-            spec: spec("ADD_COLON_SINGLE"),
-        }
-        .render(&request)
-        .unwrap();
+        let rendered = LegacyFormatter::new(spec("ADD_COLON_SINGLE"))
+            .render(&request)
+            .unwrap();
         assert_eq!(rendered, "sys|sep|USER: Hello|sep|ASSISTANT:");
     }
 

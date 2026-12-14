@@ -6,6 +6,7 @@ use serde_json::Value;
 
 mod default_filters;
 use self::default_filters::DefaultFilters;
+pub(super) use self::default_filters::{PreprocessedJinja, preprocess_hf_jinja};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum ThinkingPolicy {
@@ -120,7 +121,7 @@ impl ThinkingTemplates {
 
 /// Template rules checked before ordinary thinking toggles
 /// (`template_detection.py::REASONING_MODE_RULES` items 1..=5).
-fn fixed_checkpoint_policy(source: &str) -> Option<ThinkingPolicy> {
+pub(super) fn fixed_checkpoint_policy(source: &str) -> Option<ThinkingPolicy> {
     if always_thinks(source) || super::models::is_glm53(source) {
         Some(ThinkingPolicy::Always)
     } else if source.contains("reasoning_effort") && source.contains("[THINK]") {
@@ -194,8 +195,7 @@ fn detect_toggle_policy(
 /// `template_detection.py::REASONING_MODE_RULES` raw checkpoint toggle rules
 /// used by the legacy conversation path when inspecting the checkpoint's Jinja
 /// template, complementing `detect_reasoning_mode`.
-#[cfg(test)]
-fn legacy_template_toggle(template: &str) -> ThinkingPolicy {
+pub(super) fn legacy_template_toggle(template: &str) -> ThinkingPolicy {
     let filters = DefaultFilters::parse(template);
     if let Some(policy) = detect_toggle_policy(template, filters.as_ref()) {
         return policy;
@@ -210,7 +210,6 @@ fn legacy_template_toggle(template: &str) -> ThinkingPolicy {
     ThinkingPolicy::Unknown
 }
 
-#[cfg(test)]
 fn contains_word(haystack: &str, word: &str) -> bool {
     let is_word_char = |c: char| c.is_alphanumeric() || c == '_';
     haystack.match_indices(word).any(|(idx, _)| {

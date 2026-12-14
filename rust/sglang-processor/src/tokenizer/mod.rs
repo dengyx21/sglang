@@ -55,6 +55,49 @@ fn append_continuation(
     Ok(())
 }
 
+#[cfg(feature = "render")]
+impl crate::PreparedChat {
+    pub fn encode(&self, tokenizer: &dyn TextTokenizer) -> Result<Vec<i32>, Error> {
+        if let Some(ids) = &self.ids {
+            return Ok(ids.iter().map(|&id| id as i32).collect());
+        }
+        if self.add_special_tokens {
+            let mut ids = tokenizer.encode(self.prompt.as_str(), true)?;
+            append_continuation(tokenizer, &mut ids, &self.continuation)?;
+            return Ok(ids);
+        }
+        let segments = self.prompt.encode_segments().unwrap_or_else(|| {
+            vec![dynamo_tokenizers::EncodeSegment::new(
+                self.prompt.as_str(),
+                true,
+            )]
+        });
+        if self.chunking == crate::render::PromptChunking::KimiK3 {
+            let mut ids =
+                tokenizer.encode_segments(&crate::render::kimi_k3_chunks(&segments), false)?;
+            self.truncate_prompt_ids(&mut ids);
+            if !self.continuation.is_empty() {
+                let prefix = [dynamo_tokenizers::EncodeSegment::control(
+                    &self.continuation,
+                )];
+                let suffix =
+                    tokenizer.encode_segments(&crate::render::kimi_k3_chunks(&prefix), true)?;
+                ids.extend_from_slice(
+                    tokenizer
+                        .bos_token_id()
+                        .and_then(|bos| suffix.strip_prefix(&[bos]))
+                        .unwrap_or(&suffix),
+                );
+            }
+            return Ok(ids);
+        }
+        let mut ids = tokenizer.encode_segments(&segments, false)?;
+        self.truncate_prompt_ids(&mut ids);
+        append_continuation(tokenizer, &mut ids, &self.continuation)?;
+        Ok(ids)
+    }
+}
+
 /// Real tokenizer over two already-loaded dynamo handles. Dynamo fixes
 /// `add_special_tokens` when loading, so selecting the mode at request time
 /// requires one handle for each setting.

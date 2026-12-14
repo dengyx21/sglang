@@ -7,22 +7,14 @@ use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
 use super::pydantic_dump::{
-    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+    continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
 };
 use super::template_context::{
-    ChatTemplateKwargMode, DefaultFalseKwargMode, KwargsPolicy, join_text_parts,
-    prepare_model_jinja_args, prints_unlike_python, render_model_jinja, template_tools,
+    TemplateRequest, join_text_parts, prepare_model_jinja_args, prints_unlike_python,
+    template_tools,
 };
 use crate::render::RenderError;
-
-const KWARGS_POLICY: KwargsPolicy = KwargsPolicy {
-    chat_template: ChatTemplateKwargMode::DeclineAny,
-    default_false: DefaultFalseKwargMode::AsReserved,
-    fail_reserved: false,
-    reject_context_tokens: false,
-};
-
-const MEDIA_PARTS: &[&str] = &["image_url", "video_url", "audio_url", "input_audio"];
+use crate::render::template::{ChatInput, explicit_jinja_continuation, finish_jinja_continuation};
 
 /// What the template raises on a developer turn, which Dynamo would fold into
 /// the system turn.
@@ -57,9 +49,12 @@ pub(crate) fn render(
     content_parts: bool,
     mut request: Value,
     defaults: &HashMap<String, Value>,
+    input: ChatInput,
 ) -> Result<(String, String), RenderError> {
-    let args = prepare_model_jinja_args(&request, defaults, KWARGS_POLICY, None)?;
-    let tools = template_tools(&request, true)?;
+    let format = input.format();
+    let (args, kwargs_continuation) =
+        prepare_model_jinja_args(&request, defaults, input, Default::default(), false)?;
+    let tools = template_tools(&request, input)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
@@ -67,7 +62,8 @@ pub(crate) fn render(
         .into_iter()
         .map(|message| template_message(message, content_parts))
         .collect::<Result<Vec<_>, _>>()?;
-    let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
+    let continuing = continues_final_message(&request)?;
+    let prefix = split_jinja_continuation(&mut messages, continuing, format);
     // The template raises on a later system turn, which Dynamo would demote to a user turn.
     if messages.iter().skip(1).any(|m| m["role"] == "system") {
         return Err("System message must be at the beginning.".into());
@@ -90,7 +86,17 @@ pub(crate) fn render(
             "numbers serde_json prints unlike Python".into(),
         ));
     }
-    let prompt = render_model_jinja(formatter, None, messages, tools, args)?;
+    let final_text = explicit_jinja_continuation(format, kwargs_continuation, &mut messages)?;
+    let PromptFormatter::OAI(formatter) = formatter;
+    let mut prompt = formatter
+        .render(&TemplateRequest {
+            messages,
+            tools,
+            args,
+            add_generation_prompt: format.unwrap_or(true),
+        })
+        .map_err(|error| format!("{error:#}"))?;
+    finish_jinja_continuation(&mut prompt, final_text)?;
     Ok((prompt, prefix))
 }
 
@@ -109,11 +115,18 @@ fn template_message(message: Value, content_parts: bool) -> Result<Value, Render
     let Some(parts) = message["content"].as_array() else {
         return Ok(message);
     };
+    if parts.iter().any(|part| {
+        part["type"]
+            .as_str()
+            .is_some_and(crate::render::media::is_media_part_type)
+    }) {
+        return Err(RenderError::Declined("Qwen3.8 media".into()));
+    }
     if parts
         .iter()
-        .any(|part| MEDIA_PARTS.contains(&part["type"].as_str().unwrap_or_default()))
+        .any(|part| matches!(part["type"].as_str(), Some("thinking" | "reasoning")))
     {
-        return Err(RenderError::Declined("Qwen3.8 media".into()));
+        return Err(RenderError::Declined("thinking content parts".into()));
     }
     // Strings keep only text parts, parts lists also tool references; strings and a
     // tool result's text parts join with spaces.
