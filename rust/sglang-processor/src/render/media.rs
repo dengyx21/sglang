@@ -8,11 +8,7 @@ use serde_json::Value;
 /// "openai" content format), which builds `image_data` from the same walk and
 /// fails on an image part without a URL.
 pub fn extract_images(messages: &Value) -> Result<Vec<String>, String> {
-    let parts = (messages.as_array().into_iter().flatten())
-        .filter_map(|message| message.get("content")?.as_array())
-        .flatten()
-        .filter(|part| matches!(part["type"].as_str(), Some("image_url" | "input_image")));
-    parts
+    image_parts(messages)
         .map(|part| {
             image_url(part)
                 .map(str::to_owned)
@@ -36,6 +32,15 @@ pub fn extract_videos(messages: &Value) -> Result<Vec<String>, String> {
                 .ok_or_else(|| "video content part has no video_url url".to_owned())
         })
         .collect()
+}
+
+pub(crate) use crate::chat_protocol::is_media_part_type;
+
+fn image_parts(messages: &Value) -> impl Iterator<Item = &Value> {
+    (messages.as_array().into_iter().flatten())
+        .filter_map(|message| message.get("content")?.as_array())
+        .flatten()
+        .filter(|part| matches!(part["type"].as_str(), Some("image_url" | "input_image")))
 }
 
 /// `image_url` is an object with `url`, or (the flat form) the URL itself.
