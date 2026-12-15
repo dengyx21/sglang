@@ -362,7 +362,8 @@ fn strip_schema_identifiers(value: &mut Value) {
 
 /// `_handle_last_assistant_message`: the `continue_final_message` prefix, taken
 /// off a final assistant turn with text content; without the flag that turn
-/// renders as a user turn.
+/// renders as a user turn unless it carries `reasoning_content` for the
+/// template to render.
 pub(crate) fn split_continuation(messages: &mut Vec<Value>, continuing: bool) -> String {
     let Some(last) = messages.last_mut().filter(|m| m["role"] == "assistant") else {
         return String::new();
@@ -374,7 +375,9 @@ pub(crate) fn split_continuation(messages: &mut Vec<Value>, continuing: bool) ->
         messages.pop();
         return content;
     }
-    *last = json!({"role": "user", "content": content});
+    if last["reasoning_content"].is_null() {
+        *last = json!({"role": "user", "content": content});
+    }
     String::new()
 }
 
@@ -392,8 +395,9 @@ pub(in crate::render) fn split_jinja_continuation(
     }
 }
 
-/// The pydantic dump SGLang renders: roles lowercased, unknown and null fields
-/// dropped, `user` reduced to role and content, null content blanked.
+/// The pydantic dump SGLang renders: roles lowercased, assistant `reasoning`
+/// promoted to `reasoning_content` when unset (`_reasoning_alias`), unknown
+/// and null fields dropped, `user` reduced to role and content, null content blanked.
 pub(in crate::render) fn engine_message(message: Value) -> Value {
     let mut input = match message {
         Value::Object(message) => message,
@@ -404,6 +408,12 @@ pub(in crate::render) fn engine_message(message: Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_lowercase();
+    if role == "assistant"
+        && input.get("reasoning_content").is_none_or(Value::is_null)
+        && let Some(reasoning) = input.remove("reasoning").filter(Value::is_string)
+    {
+        input.insert("reasoning_content".into(), reasoning);
+    }
     let content = input.remove("content").filter(|value| !value.is_null());
     let mut message = Map::new();
     // Pydantic's model_dump emits fields in declaration order.
@@ -492,7 +502,7 @@ pub(in crate::render) fn normalize_tools(
 }
 
 /// `validate_assistant_tool_call_names` + `normalize_assistant_tool_call_arguments(strict=True)`:
-/// each assistant tool call needs a non-empty `function.name`, and string
+/// each assistant call must have a non-empty string `function.name`, and string
 /// arguments must parse to a JSON object. Nesting beyond serde_json's recursion
 /// limit, which orjson parses, is left to the engine.
 pub(in crate::render) fn parse_tool_arguments(message: &mut Value) -> Result<(), RenderError> {
@@ -501,7 +511,7 @@ pub(in crate::render) fn parse_tool_arguments(message: &mut Value) -> Result<(),
     }
     let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
     for (index, call) in calls.into_iter().flatten().enumerate() {
-        let Some(function) = call.get_mut("function") else {
+        let Some(function) = call.get_mut("function").and_then(Value::as_object_mut) else {
             continue;
         };
         if function
@@ -580,4 +590,100 @@ fn function_fields(tool: &Value) -> Result<FunctionFields<'_>, String> {
         strict: flag(f.get("strict"))?,
         defer_loading: defer,
     })
+}
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{engine_message, parse_tool_arguments, split_continuation};
+
+    #[test]
+    fn split_continuation_keeps_assistant_with_reasoning_content() {
+        for reasoning in [json!("thought"), json!("")] {
+            let mut messages = vec![
+                json!({"role": "user", "content": "Hi"}),
+                json!({"role": "assistant", "content": "Partial", "reasoning_content": reasoning}),
+            ];
+            let original = messages.clone();
+            assert_eq!(split_continuation(&mut messages, false), "");
+            assert_eq!(messages, original);
+        }
+
+        for reasoning in [None, Some(json!(null))] {
+            let mut assistant = json!({"role": "assistant", "content": "Partial"});
+            if let Some(value) = reasoning {
+                assistant["reasoning_content"] = value;
+            }
+            let mut messages = vec![json!({"role": "user", "content": "Hi"}), assistant];
+            assert_eq!(split_continuation(&mut messages, false), "");
+            assert_eq!(messages[1], json!({"role": "user", "content": "Partial"}));
+        }
+
+        let mut messages = vec![
+            json!({"role": "user", "content": "Hi"}),
+            json!({"role": "assistant", "content": "Partial", "reasoning_content": "thought"}),
+        ];
+        assert_eq!(split_continuation(&mut messages, true), "Partial");
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[test]
+    fn engine_message_promotes_assistant_reasoning_alias() {
+        for role in ["assistant", "ASSISTANT"] {
+            let dumped = engine_message(json!({
+                "role": role,
+                "content": "Ans",
+                "reasoning": "Thought",
+            }));
+            assert_eq!(dumped["role"], "assistant");
+            assert_eq!(dumped["reasoning_content"], "Thought");
+            assert!(dumped.get("reasoning").is_none());
+
+            let dumped_null = engine_message(json!({
+                "role": role,
+                "content": "Ans",
+                "reasoning": "Thought",
+                "reasoning_content": null,
+            }));
+            assert_eq!(dumped_null["reasoning_content"], "Thought");
+        }
+
+        let explicit_wins = engine_message(json!({
+            "role": "assistant",
+            "content": "Ans",
+            "reasoning": "Fallback",
+            "reasoning_content": "Explicit",
+        }));
+        assert_eq!(explicit_wins["reasoning_content"], "Explicit");
+        assert!(explicit_wins.get("reasoning").is_none());
+
+        let non_string_ignored = engine_message(json!({
+            "role": "assistant",
+            "content": "Ans",
+            "reasoning": 42,
+        }));
+        assert!(non_string_ignored.get("reasoning_content").is_none());
+
+        let user_ignored = engine_message(json!({
+            "role": "user",
+            "content": "Hi",
+            "reasoning": "Thought",
+        }));
+        assert_eq!(user_ignored, json!({"role": "user", "content": "Hi"}));
+    }
+
+    #[test]
+    fn parse_tool_arguments_requires_function_name() {
+        for name in [json!(null), json!(""), json!(123)] {
+            let mut message = engine_message(json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{"id": "a", "type": "function", "function": {"name": name, "arguments": "{}"}}],
+            }));
+            assert!(matches!(
+                parse_tool_arguments(&mut message),
+                Err(crate::render::RenderError::Failed(msg)) if msg.contains("'function.name' is required")
+            ));
+        }
+    }
 }

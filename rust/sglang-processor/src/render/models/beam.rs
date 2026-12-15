@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use dynamo_renderer::PromptFormatter;
 use serde_json::Value;
 
-use super::pydantic_dump::{continues_final_message, engine_message, parse_tool_arguments};
+use super::pydantic_dump::{
+    continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
+};
 use super::template_context::{
     PreservedRequest, has_negative_zero, prepare_model_jinja_args, template_tools,
 };
@@ -34,11 +36,7 @@ pub(crate) fn render(
         prepare_model_jinja_args(&request, defaults, input, Default::default(), true)?;
     let tools = template_tools(&request, input)?;
     let mut messages = prepare_messages(messages)?;
-    let prefix = if format.is_none() || continuing {
-        split_beam_continuation(&mut messages, continuing)
-    } else {
-        String::new()
-    };
+    let prefix = split_jinja_continuation(&mut messages, continuing, format);
     if messages.is_empty() {
         return Err("no messages to render".into());
     }
@@ -69,23 +67,6 @@ fn prepare_messages(messages: Vec<Value>) -> Result<Vec<Value>, RenderError> {
         parse_tool_arguments(message)?;
     }
     messages.into_iter().map(template_message).collect()
-}
-
-fn split_beam_continuation(messages: &mut Vec<Value>, continuing: bool) -> String {
-    let Some(last) = messages.last_mut().filter(|m| m["role"] == "assistant") else {
-        return String::new();
-    };
-    let Some(content) = last["content"].as_str().map(str::to_owned) else {
-        return String::new();
-    };
-    if continuing {
-        messages.pop();
-        return content;
-    }
-    if last["reasoning_content"].is_null() {
-        *last = serde_json::json!({"role": "user", "content": content});
-    }
-    String::new()
 }
 
 fn template_message(mut message: Value) -> Result<Value, RenderError> {
@@ -121,4 +102,68 @@ fn template_message(mut message: Value) -> Result<Value, RenderError> {
     }
     message["content"] = texts.join(" ").into();
     Ok(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use serde_json::json;
+
+    use crate::render::ChatFormatter;
+
+    #[test]
+    fn trailing_assistant_reasoning_and_alias_match_python() {
+        let template = concat!(
+            "{#- <|channel|> <rfl:parameter -#}",
+            "{% for m in messages %}<{{ m.role }}>",
+            "{% if m.reasoning_content is defined %}[think]{{ m.reasoning_content }}[/think]{% endif %}",
+            "{{ m.content }}{% endfor %}",
+            "{% if add_generation_prompt %}<assistant>{% endif %}"
+        );
+        let formatter =
+            ChatFormatter::from_tokenizer_config(&json!({"chat_template": template})).unwrap();
+
+        let no_reasoning = json!({"messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Partial"},
+        ]});
+        assert_eq!(
+            formatter
+                .render_request(no_reasoning, &HashMap::new())
+                .unwrap()
+                .0
+                .into_text(),
+            "<user>Hi<user>Partial<assistant>"
+        );
+
+        let with_reasoning_explicit_false = json!({
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Partial", "reasoning_content": "Thought"},
+            ],
+            "continue_final_message": false,
+        });
+        assert_eq!(
+            formatter
+                .render_request(with_reasoning_explicit_false, &HashMap::new())
+                .unwrap()
+                .0
+                .into_text(),
+            "<user>Hi<assistant>[think]Thought[/think]Partial<assistant>"
+        );
+
+        let with_alias = json!({"messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Partial", "reasoning": "R"},
+        ]});
+        assert_eq!(
+            formatter
+                .render_request(with_alias, &HashMap::new())
+                .unwrap()
+                .0
+                .into_text(),
+            "<user>Hi<assistant>[think]R[/think]Partial<assistant>"
+        );
+    }
 }
