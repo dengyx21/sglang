@@ -113,6 +113,10 @@ enum PrefixPolicy {
         default_enabled: bool,
     },
     Effort,
+    EffortToggle {
+        default_enabled: bool,
+        disable_values: &'static [&'static str],
+    },
     MiniMax,
 }
 
@@ -129,11 +133,22 @@ impl PrefixPolicy {
             "minimax-m3" => return Self::MiniMax,
             _ => {}
         }
+        if let Some((default_enabled, disable_values)) =
+            super::models::ModelEffort::legacy_effort_toggle(parser, checkpoint)
+        {
+            return Self::EffortToggle {
+                default_enabled,
+                disable_values,
+            };
+        }
         if let Some(source) = checkpoint {
             match fixed_checkpoint_policy(source) {
                 Some(ThinkingPolicy::Always) => return Self::Always,
                 Some(ThinkingPolicy::ReasoningEffort) => return Self::Effort,
                 _ => {}
+            }
+            if super::models::ModelEffort::detect(source).suppresses_legacy_toggle() {
+                return Self::Never;
             }
             match legacy_template_toggle(source) {
                 ThinkingPolicy::TemplateToggle {
@@ -183,6 +198,11 @@ impl LegacyFormatter {
     pub(super) fn configure_reasoning(&mut self, parser: &str, checkpoint: Option<&str>) {
         self.reasoning = PrefixPolicy::for_parser(parser, checkpoint);
         self.has_reasoning_parser = true;
+        let effort = checkpoint
+            .map(super::models::ModelEffort::detect)
+            .unwrap_or_default();
+        self.model_hooks
+            .configure_template_parser(Some(parser), effort);
     }
 
     pub(super) fn effective_hooks(&self) -> super::models::ModelReasoningHooks {
@@ -214,6 +234,14 @@ impl LegacyFormatter {
                 default_enabled: false,
             } => kwargs.get(key) == Some(&Value::Bool(true)),
             PrefixPolicy::Effort => effort.is_some_and(|value| value != "none"),
+            PrefixPolicy::EffortToggle {
+                default_enabled,
+                disable_values,
+            } => effort.map_or(default_enabled, |value| {
+                !value
+                    .as_str()
+                    .is_some_and(|text| disable_values.contains(&text))
+            }),
             PrefixPolicy::MiniMax => kwargs
                 .get("thinking_mode")
                 .is_some_and(|value| value == "enabled"),

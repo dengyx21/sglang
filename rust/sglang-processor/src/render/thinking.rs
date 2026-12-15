@@ -7,6 +7,7 @@ use serde_json::Value;
 mod default_filters;
 use self::default_filters::DefaultFilters;
 pub(super) use self::default_filters::{PreprocessedJinja, preprocess_hf_jinja};
+use super::models::ModelEffort;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum ThinkingPolicy {
@@ -150,17 +151,32 @@ fn is_qwen4_template(template: &str) -> bool {
         && template.contains("<parameter=")
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct DetectedReasoningMode {
+    pub(super) policy: ThinkingPolicy,
+    pub(super) effort: ModelEffort,
+}
+
 /// Evaluate `parser/template_detection.py::REASONING_MODE_RULES`.
-fn detect_reasoning_mode(template: &str) -> ThinkingPolicy {
+pub(super) fn detect_reasoning_mode(template: &str) -> DetectedReasoningMode {
     if let Some(policy) = fixed_checkpoint_policy(template) {
-        return policy;
+        return DetectedReasoningMode {
+            policy,
+            effort: ModelEffort::Default,
+        };
+    }
+    if super::models::hunyuan::matches_template(template) {
+        return DetectedReasoningMode {
+            policy: ThinkingPolicy::Unknown,
+            effort: ModelEffort::Hunyuan,
+        };
     }
     let filters = DefaultFilters::parse(template);
-    detect_toggle_policy(template, filters.as_ref()).unwrap_or(ThinkingPolicy::Unknown)
+    detect_toggle_policy(template, filters.as_ref()).unwrap_or_default()
 }
 
 fn detect_thinking_policy(template: &str) -> ThinkingPolicy {
-    detect_reasoning_mode(template)
+    detect_reasoning_mode(template).policy
 }
 
 /// Shared HF (`detect_reasoning_mode`) and legacy (`legacy_template_toggle`)
@@ -168,25 +184,30 @@ fn detect_thinking_policy(template: &str) -> ThinkingPolicy {
 fn detect_toggle_policy(
     template: &str,
     filters: Option<&DefaultFilters>,
-) -> Option<ThinkingPolicy> {
+) -> Option<DetectedReasoningMode> {
+    let toggle =
+        |key: &'static str, default_enabled: bool, effort: ModelEffort| DetectedReasoningMode {
+            policy: ThinkingPolicy::TemplateToggle {
+                key,
+                default_enabled,
+            },
+            effort,
+        };
     if is_qwen4_template(template) {
-        return Some(ThinkingPolicy::TemplateToggle {
-            key: "enable_thinking",
-            default_enabled: true,
-        });
+        return Some(toggle("enable_thinking", true, ModelEffort::Default));
+    }
+    if filters.is_some_and(|f| f.has("enable_thinking", false)) {
+        return Some(toggle("enable_thinking", false, ModelEffort::Default));
+    }
+    if super::models::nemotron::matches_template(template) {
+        return Some(toggle("enable_thinking", true, ModelEffort::Nemotron));
     }
     for key in ["enable_thinking", "thinking"] {
         if filters.is_some_and(|f| f.has(key, false)) {
-            return Some(ThinkingPolicy::TemplateToggle {
-                key,
-                default_enabled: false,
-            });
+            return Some(toggle(key, false, ModelEffort::Default));
         }
         if has_raw_toggle_default_true(template, key) || filters.is_some_and(|f| f.has(key, true)) {
-            return Some(ThinkingPolicy::TemplateToggle {
-                key,
-                default_enabled: true,
-            });
+            return Some(toggle(key, true, ModelEffort::Default));
         }
     }
     None
@@ -197,8 +218,8 @@ fn detect_toggle_policy(
 /// template, complementing `detect_reasoning_mode`.
 pub(super) fn legacy_template_toggle(template: &str) -> ThinkingPolicy {
     let filters = DefaultFilters::parse(template);
-    if let Some(policy) = detect_toggle_policy(template, filters.as_ref()) {
-        return policy;
+    if let Some(detected) = detect_toggle_policy(template, filters.as_ref()) {
+        return detected.policy;
     }
     // Preserve the fallback only for unsupported syntax where a request
     // variable may actually be the target of a default filter.
@@ -556,7 +577,11 @@ mod tests {
                 key,
                 default_enabled: true,
             };
-            assert_eq!(detect_reasoning_mode(template), expected, "hf: {template}");
+            assert_eq!(
+                detect_reasoning_mode(template).policy,
+                expected,
+                "hf: {template}"
+            );
             assert_eq!(
                 legacy_template_toggle(template),
                 expected,
@@ -580,7 +605,7 @@ mod tests {
             "{% set ns = namespace(x=1) %}{% set enable_thinking = true %}",
         ] {
             assert_eq!(
-                detect_reasoning_mode(template),
+                detect_reasoning_mode(template).policy,
                 ThinkingPolicy::Unknown,
                 "hf rejected: {template}"
             );
@@ -594,6 +619,8 @@ mod tests {
 
     #[test]
     fn hf_and_legacy_toggle_detection_stay_unified() {
+        use super::{DetectedReasoningMode, ModelEffort};
+
         let toggle_false = ThinkingPolicy::TemplateToggle {
             key: "enable_thinking",
             default_enabled: false,
@@ -602,9 +629,12 @@ mod tests {
             {% if enable_thinking is not defined %}{% set enable_thinking = false %}{% endif %}";
         assert_eq!(
             detect_reasoning_mode(qwen4),
-            ThinkingPolicy::TemplateToggle {
-                key: "enable_thinking",
-                default_enabled: true,
+            DetectedReasoningMode {
+                policy: ThinkingPolicy::TemplateToggle {
+                    key: "enable_thinking",
+                    default_enabled: true,
+                },
+                effort: ModelEffort::Default,
             }
         );
         assert_eq!(
@@ -620,7 +650,11 @@ mod tests {
             "{% generation %}{{ enable_thinking | default(false) }}{% endgeneration %}",
             "{% for m in messages %}{% if m.role == 'x' %}{% break %}{% endif %}{% endfor %}{{ enable_thinking | default(false) }}",
         ] {
-            assert_eq!(detect_reasoning_mode(template), toggle_false, "{template}");
+            assert_eq!(
+                detect_reasoning_mode(template).policy,
+                toggle_false,
+                "{template}"
+            );
             assert_eq!(legacy_template_toggle(template), toggle_false, "{template}");
         }
 
@@ -632,7 +666,7 @@ mod tests {
             "{% do items.append('x') %}{{ enable_thinking | default(false) }}",
         ] {
             assert_eq!(
-                detect_reasoning_mode(template),
+                detect_reasoning_mode(template).policy,
                 ThinkingPolicy::Unknown,
                 "hf: {template}"
             );
@@ -650,6 +684,99 @@ mod tests {
         assert_eq!(
             ThinkingTemplates::from_config(&array_cfg).default_policy(),
             ThinkingPolicy::Unknown
+        );
+    }
+
+    #[test]
+    fn hunyuan_and_nemotron_effort_rules_respect_rule_precedence() {
+        use super::{DetectedReasoningMode, ModelEffort};
+
+        // Rules 1..=5 win before Rule 6 (Hunyuan).
+        assert_eq!(
+            detect_reasoning_mode(
+                "{# <|channel|> reasoning_effort reasoning_mode_token no_think #}"
+            ),
+            DetectedReasoningMode {
+                policy: ThinkingPolicy::Always,
+                effort: ModelEffort::Default,
+            }
+        );
+
+        // Rule 6 (Hunyuan) wins before generic enable_thinking toggle.
+        assert_eq!(
+            detect_reasoning_mode(
+                "{% set reasoning_mode_token = 'no_think' %}{{ reasoning_effort }}\
+                 {{ enable_thinking | default(false) }}"
+            ),
+            DetectedReasoningMode {
+                policy: ThinkingPolicy::Unknown,
+                effort: ModelEffort::Hunyuan,
+            }
+        );
+
+        // Rule 7 (Qwen4) wins before explicit enable_thinking default false.
+        assert_eq!(
+            detect_reasoning_mode(
+                "Reasoning effort is set to high {{ preserve_thinking }} <function=f><parameter=x>\
+                 {% if enable_thinking is not defined %}{% set enable_thinking = false %}{% endif %}"
+            ),
+            DetectedReasoningMode {
+                policy: ThinkingPolicy::TemplateToggle {
+                    key: "enable_thinking",
+                    default_enabled: true,
+                },
+                effort: ModelEffort::Default,
+            }
+        );
+
+        // Rule 8 (explicit enable_thinking default false) wins before Rule 9 (Nemotron),
+        // including `if enable_thinking is not defined` via AST guarded default detection.
+        for guard in [
+            "{% if not enable_thinking is defined %}{% set enable_thinking = false %}{% endif %}",
+            "{% if enable_thinking is not defined %}{% set enable_thinking = false %}{% endif %}",
+            "{% if enable_thinking is undefined %}{% set enable_thinking = False %}{% endif %}",
+        ] {
+            assert_eq!(
+                detect_reasoning_mode(&format!(
+                    "{{% set truncate_history_thinking = true %}}{{{{ low_effort }}}}{guard}"
+                )),
+                DetectedReasoningMode {
+                    policy: ThinkingPolicy::TemplateToggle {
+                        key: "enable_thinking",
+                        default_enabled: false,
+                    },
+                    effort: ModelEffort::Default,
+                },
+                "{guard}"
+            );
+        }
+
+        // Competing writes disqualify Rule 8, so Rule 9 (Nemotron) applies.
+        assert_eq!(
+            detect_reasoning_mode(
+                "{% set truncate_history_thinking = true %}{{ low_effort }}\
+                 {% if enable_thinking is not defined %}{% set enable_thinking = false %}{% endif %}\
+                 {% set enable_thinking = true %}"
+            ),
+            DetectedReasoningMode {
+                policy: ThinkingPolicy::TemplateToggle {
+                    key: "enable_thinking",
+                    default_enabled: true,
+                },
+                effort: ModelEffort::Nemotron,
+            }
+        );
+
+        // Rule 9 (Nemotron) sets enable_thinking default true + Nemotron effort.
+        assert_eq!(
+            detect_reasoning_mode("{% set truncate_history_thinking = true %}{{ low_effort }}"),
+            DetectedReasoningMode {
+                policy: ThinkingPolicy::TemplateToggle {
+                    key: "enable_thinking",
+                    default_enabled: true,
+                },
+                effort: ModelEffort::Nemotron,
+            }
         );
     }
 }

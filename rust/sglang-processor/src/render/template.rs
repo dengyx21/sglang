@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::content_format::takes_content_parts;
 use super::models::{
-    ModelReasoningHooks, PreservedRefRequest, continues_final_message, engine_message,
+    ModelEffort, ModelReasoningHooks, PreservedRefRequest, continues_final_message, engine_message,
     normalize_tools, parse_tool_arguments, split_continuation, split_jinja_continuation,
     tool_model_dump, validate_jinja_kwargs,
 };
@@ -142,10 +142,14 @@ pub(in crate::render) fn template_reasoning_args(
             kwargs.entry(key.into()).or_insert(thinking.into());
         }
     }
-    let kwargs_effort = kwargs.remove("reasoning_effort");
-    hooks.validate_kwargs_effort(kwargs_effort.as_ref())?;
-    if let Some(value) = kwargs_effort.filter(|value| !value.is_null()) {
-        effort = Some(value);
+    if hooks.moves_kwargs_effort_to_request() {
+        let kwargs_effort = kwargs.remove("reasoning_effort");
+        hooks.validate_kwargs_effort(kwargs_effort.as_ref())?;
+        if let Some(value) = kwargs_effort.filter(|value| !value.is_null()) {
+            effort = Some(value);
+        }
+    } else {
+        hooks.validate_kwargs_effort(kwargs.get("reasoning_effort"))?;
     }
     hooks.before_defaults(&mut kwargs, &mut effort, body);
     if !defaults.is_empty() {
@@ -159,7 +163,7 @@ pub(in crate::render) fn template_reasoning_args(
                 .cloned();
         }
     }
-    hooks.after_defaults(&mut kwargs, &mut effort, body);
+    hooks.after_defaults(&mut kwargs, &mut effort, body)?;
     Ok((kwargs, effort))
 }
 
@@ -169,15 +173,16 @@ pub struct JinjaTemplate {
     context: String,
     special_tokens: HashMap<String, Value>,
     content_parts: Option<bool>,
+    effort: ModelEffort,
     pub(super) response_template_parser: bool,
     model_hooks: ModelReasoningHooks,
 }
 
 impl JinjaTemplate {
     pub(super) fn new(config: &Value, context: String, model_type: Option<&str>) -> Self {
-        let content_parts = config["chat_template"]
-            .as_str()
-            .and_then(takes_content_parts);
+        let template = config["chat_template"].as_str();
+        let content_parts = template.and_then(takes_content_parts);
+        let effort = template.map(ModelEffort::detect).unwrap_or_default();
         Self {
             context,
             special_tokens: [
@@ -199,9 +204,15 @@ impl JinjaTemplate {
             })
             .collect(),
             content_parts,
+            effort,
             response_template_parser: false,
             model_hooks: ModelReasoningHooks::from_model_type(model_type),
         }
+    }
+
+    pub(super) fn configure_reasoning_parser(&mut self, parser: Option<&str>) {
+        self.model_hooks
+            .configure_template_parser(parser, self.effort);
     }
 
     pub(super) fn effective_hooks(&self) -> ModelReasoningHooks {
@@ -223,6 +234,7 @@ impl JinjaTemplate {
             message: message.into(),
         };
         let mut args = TemplateArgs::from_request(&body, defaults, input, self.effective_hooks())?;
+        self.effort.apply(args.effort.as_ref(), &mut args.kwargs);
         let continuing = args
             .continuing
             .as_ref()
@@ -635,6 +647,14 @@ impl ChatFormatter {
                 | ChatFormatter::Step3p5 { .. }
         );
         let mut owned_args = args.clone();
+        if let ChatFormatter::HuggingFace {
+            jinja: Some(jinja), ..
+        } = self
+        {
+            jinja
+                .effort
+                .apply(owned_args.effort.as_ref(), &mut owned_args.kwargs);
+        }
         let tools = jinja.then(|| owned_args.tools.take());
         let request = TemplateArgsRequest {
             request,
