@@ -329,6 +329,8 @@ ChatResponseProcessor::new(tool_parser, reasoning_parser, tools, tool_choice, us
     .process_stream(Stream<DecodedChatEvent>) -> Stream<ChatEvent>
 split_reasoning(reasoning_parser, &options, text, token_ids) -> (reasoning, normal)
 ReasoningStreamSplitter::new(reasoning_parser, options).split(text, token_ids)
+prompt_starts_in_reasoning(reasoning_parser, prompt) -> bool
+GEMMA4_REASONING_START: &str
 tool_constraint(tool_parser, &dynamo_tool_choice(&tool_choice), &tools, parallel_tool_calls)
     -> Result<Option<ToolConstraint>, ProcessorError>
 tool_call_stream(tool_parser, tool_choice, tools, uses_tool_call_structural_tag, Stream<chunk>) -> Stream<chunk>

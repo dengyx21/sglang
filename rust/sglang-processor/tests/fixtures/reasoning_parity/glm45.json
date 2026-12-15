@@ -6,7 +6,8 @@
     {"chunks": ["<think>", "reason", "</think>", "done"]},
     {"chunks": ["I should call a tool", "<tool_", "call>get_weather</tool_call>"]},
     {"chunks": ["mention <tool_call> inline", "</think>", "ans"]},
-    {"chunks": ["ends at <tool_"]}
+    {"chunks": ["ends at <tool_"]},
+    {"chunks": ["reason<tool_call>call</think>"]}
   ],
   "cases": [
     {
@@ -126,14 +127,14 @@
       "force": true,
       "stream": true,
       "steps": [["mention ", "<tool_call> inline"], ["", "</think>"], ["", "ans"], ["", ""]],
-      "unary": ["mention <tool_call> inline", "ans"]
+      "unary": ["mention ", "<tool_call> inline</think>ans"]
     },
     {
       "input": 4,
       "force": true,
       "stream": false,
       "steps": [["mention ", "<tool_call> inline"], ["", "</think>"], ["", "ans"], ["", ""]],
-      "unary": ["mention <tool_call> inline", "ans"]
+      "unary": ["mention ", "<tool_call> inline</think>ans"]
     },
     {
       "input": 4,
@@ -176,6 +177,34 @@
       "stream": false,
       "steps": [["", "ends at <tool_"], ["", ""]],
       "unary": ["", "ends at <tool_"]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": true,
+      "steps": [["reason", "<tool_call>call</think>"], ["", ""]],
+      "unary": ["reason", "<tool_call>call</think>"]
+    },
+    {
+      "input": 6,
+      "force": true,
+      "stream": false,
+      "steps": [["reason", "<tool_call>call</think>"], ["", ""]],
+      "unary": ["reason", "<tool_call>call</think>"]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": true,
+      "steps": [["", "reason<tool_call>call</think>"], ["", ""]],
+      "unary": ["", "reason<tool_call>call</think>"]
+    },
+    {
+      "input": 6,
+      "force": false,
+      "stream": false,
+      "steps": [["", "reason<tool_call>call</think>"], ["", ""]],
+      "unary": ["", "reason<tool_call>call</think>"]
     }
   ]
 }
